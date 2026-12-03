@@ -44,3 +44,8 @@ _samples/
 debug_*.png
 debug_*.html
 _ui_shot.png
+
+# 验证产物与探针文件（本地取证）
+_verify/
+_probe_*.xml
+_probe_*.json

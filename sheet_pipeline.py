@@ -1313,6 +1313,33 @@ def _pulu_strip_pedal(x: str):
     return _PULU_PEDAL_DIR.sub('', x), len(hits)
 
 
+_PULU_BRAND_TAGS = ('creator', 'rights', 'source', 'software', 'credit-words')
+
+
+def _pulu_strip_brand(x: str):
+    """清掉酷狗 Pulu 编辑器写进元数据的品牌行。返回 (新文本, 删除数)。
+
+    实测（2026-12-03 取样 558KB 原始 XML）：全库只有这一处品牌痕迹 ——
+        <creator type="composer">Pulu v1.3.5</creator>
+    MuseScore 把它当作曲者，渲染到**首页右上角的版权位**，成品上就印着 "Pulu v1.3.5"。
+
+    只清元数据/版权类节点，绝不做全文替换：
+    歌词里若真出现 "pulu" 那是歌曲内容，删掉就是篡改谱面。
+    """
+    n = 0
+
+    def _drop(m):
+        nonlocal n
+        if 'pulu' in m.group(0).lower():
+            n += 1
+            return ''
+        return m.group(0)
+
+    for tag in _PULU_BRAND_TAGS:
+        x = re.sub(r'<%s\b[^>]*>[^<]*</%s>' % (tag, tag), _drop, x)
+    return x, n
+
+
 def _pulu_set_title(x: str, title: str) -> str:
     """标题规范化：Pulu 原始标题是占位串（如 Piano Solo Score (Medium)），用歌名覆盖。"""
     if '<work-title>' in x:
@@ -3068,6 +3095,7 @@ def process_pulu(input_str: str, output_dir: str, custom: str = "",
 
         x, n_osmd = _pulu_strip_osmd(raw)      # 必须在写盘前删：交付件要能被 MuseScore 直接打开
         x, n_pedal = _pulu_strip_pedal(x)
+        x, n_brand = _pulu_strip_brand(x)      # 去掉 "Pulu v1.3.5" 品牌行（成品不留第三方水印）
         x = _pulu_set_title(x, custom or song)
         if sheet_kind == 'violin':
             x, n_drop = _pulu_keep_first_part(x)
@@ -3094,11 +3122,16 @@ def process_pulu(input_str: str, output_dir: str, custom: str = "",
         n_note = len(re.findall(r'<note[ >/]', x))
         n_lyric = len(re.findall(r'<lyric', x))
         n_left = len(_PULU_OSMD_ATTR.findall(x))
+        # 品牌字样只在 <identification> 内校验（歌词里出现 pulu 属正常内容，不该判错）
+        _ident = re.search(r'<identification>.*?</identification>', x, re.S)
+        n_brand_left = len(re.findall(r'pulu', _ident.group(0), re.I)) if _ident else 0
         cn = _pdf_cjk_count(out)
-        print(f"[pulu] 自检：删osmdScoreType={n_osmd} 清踏板={n_pedal} 裁声部={n_drop} "
-              f"音符={n_note} 歌词={n_lyric} 残留属性={n_left} PDF汉字={cn}")
+        print(f"[pulu] 自检：删osmdScoreType={n_osmd} 清踏板={n_pedal} 去品牌={n_brand} "
+              f"裁声部={n_drop} 音符={n_note} 歌词={n_lyric} 残留属性={n_left} PDF汉字={cn}")
         if n_left:
             raise ValueError(f"自检未通过：谱面仍含 {n_left} 处 osmdScoreType（MuseScore 打开会崩溃）")
+        if n_brand_left:
+            raise ValueError(f"自检未通过：元数据仍含 {n_brand_left} 处 Pulu 品牌字样（成品会印在首页右上角）")
         if n_lyric == 0:
             print("[pulu] ⚠ 未提取到歌词（酷狗侧该谱可能本就没有对轴歌词）")
         if cn == 0:
