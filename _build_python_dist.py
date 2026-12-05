@@ -72,7 +72,13 @@ def main():
 
     # 6. copy pipeline script
     print("== copy pipeline ==")
-    shutil.copy(os.path.join(ROOT, "sheet_pipeline.py"), DIST)
+    for f in ("sheet_pipeline.py", "jianpu_render.py", "chord_diagram.py", "library_ops.py"):
+        src = os.path.join(ROOT, f)
+        if os.path.isfile(src):
+            shutil.copy(src, DIST)
+            print("   ", f)
+        else:
+            print("   [WARN] 缺少", f)
 
     # 7. test
     print("== test imports ==")

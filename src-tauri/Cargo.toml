@@ -1,6 +1,6 @@
 [package]
 name = "score-studio"
-version = "0.3.13"
+version = "0.3.14"
 description = "Score Studio · 曲谱工坊（巴洛克古典主题外壳）"
 edition = "2021"
 rust-version = "1.77.2"
@@ -20,7 +20,10 @@ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dw
 
 [profile.release]
 panic = "abort"
-codegen-units = 1
-lto = true
+# 2026-12-05：codegen-units=1 + lto=true 在本机（32G，但常驻 VRChat/Unity 占用 ~7G）
+# 会触发 rustc-LLVM "out of memory / Allocation failed"，构建直接失败。
+# 改 thin LTO + cu=4：峰值内存降到可构建范围，体积/性能差异对桌面应用可忽略。
+codegen-units = 4
+lto = "thin"
 opt-level = "s"
 strip = true

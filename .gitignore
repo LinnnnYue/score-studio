@@ -38,6 +38,10 @@ _selftest_out/
 _probe_out/
 _test_out/
 _probe_*.py
+_selftest_kinds.py
+_selftest_kinds/
+_rel_*.md
+_tab_url.txt
 
 # 本地样张与调试残留
 _samples/

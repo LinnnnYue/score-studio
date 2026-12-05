@@ -1444,6 +1444,43 @@ def _pulu_resolve_opern(input_str: str, kind: str):
 _DUR_TYPE = {16: 'whole', 12: 'half', 8: 'half', 6: 'quarter', 4: 'quarter',
              3: 'eighth', 2: 'eighth', 1: '16th'}
 
+# ── 和弦移调（2026-12-05）──────────────────────────────────────────────
+# 酷狗弹唱谱数据层是**原调**（《我爱你》为 D 调：Bm / F#m / G / D），
+# 而页面给吉他手看的是「C 调指法 + 变调夹 2 品」（Am / Em / F / C）。
+# 两者不是谁错，但**谱面必须与和弦指法图同一套调**，否则指法图对不上和弦名。
+# 故按页面参数（meta.key / meta.capo）整体移调，谱面与官方指法表保持一致。
+_PC_SHARP = ('C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B')
+_PC_INDEX = {'C': 0, 'C#': 1, 'Db': 1, 'D': 2, 'D#': 3, 'Eb': 3, 'E': 4, 'F': 5,
+             'F#': 6, 'Gb': 6, 'G': 7, 'G#': 8, 'Ab': 8, 'A': 9, 'A#': 10,
+             'Bb': 10, 'B': 11}
+_PC_FIFTHS = {0: 0, 1: -5, 2: 2, 3: -3, 4: 4, 5: -1, 6: 6, 7: 1, 8: -4, 9: 3,
+              10: -2, 11: 5}
+
+
+def _pc_of(name: str):
+    """音名 / 和弦名 → 半音序号；认不出返回 None。"""
+    m = re.match(r'^([A-G](?:#|b)?)', (name or '').strip())
+    return _PC_INDEX.get(m.group(1)) if m else None
+
+
+def _transpose_chord(name: str, semis: int) -> str:
+    """和弦名整体移调：只移根音，品质与转位标记（:maj/3）原样保留。"""
+    if not semis:
+        return name
+    m = re.match(r'^([A-G](?:#|b)?)(.*)$', (name or '').strip())
+    if not m:
+        return name
+    pc = _PC_INDEX.get(m.group(1))
+    if pc is None:
+        return name
+    return _PC_SHARP[(pc + semis) % 12] + m.group(2)
+
+
+def _shortest_transpose(from_pc: int, to_pc: int) -> int:
+    """最短路径移调（-6..+5），避免把和弦名字母推到偏僻写法。"""
+    d = (to_pc - from_pc) % 12
+    return d - 12 if d > 6 else d
+
 
 def _dur_type(d: int) -> str:
     """时长（单位）→ MusicXML <type>。非标准时值取最接近的显示类型；
@@ -1455,7 +1492,8 @@ def _dur_type(d: int) -> str:
     return _DUR_TYPE[near]
 
 
-def _pulu_chord_musicxml(songobj: dict, title: str) -> tuple:
+def _pulu_chord_musicxml(songobj: dict, title: str, transpose: int = 0,
+                         credit_line: str = '') -> tuple:
     """弹唱谱 beatArray → 和弦节奏谱 MusicXML（slash 记谱 + 和弦记号 + 逐字歌词）。
 
     为什么不是六线谱：酷狗该谱源的 beatArray 里 noteArray 全为空 ——
@@ -1474,7 +1512,15 @@ def _pulu_chord_musicxml(songobj: dict, title: str) -> tuple:
     bps = int(songobj.get('beatPerSection') or 4)
     if bps not in (2, 3, 4, 6, 8):
         bps = 4
-    fifths = _psv_tone_to_fifths(songobj.get('songTone') or songobj.get('songOriginalTone'))
+    _tone = songobj.get('songTone') or songobj.get('songOriginalTone')
+    _tone_pc = _pc_of(_tone)
+    if transpose and _tone_pc is not None:
+        _tpc = (_tone_pc + transpose) % 12
+        fifths = _PC_FIFTHS[_tpc]
+        key_name = _PC_SHARP[_tpc]
+    else:
+        fifths = _psv_tone_to_fifths(_tone)
+        key_name = _PC_SHARP[_tone_pc] if _tone_pc is not None else 'C'
     bpm = float(songobj.get('songBPM') or 0)
     capo = int(songobj.get('capoNum') or 0)
     ppb = float(songobj.get('partnotePerBeat') or 4) or 4.0
@@ -1538,12 +1584,23 @@ def _pulu_chord_musicxml(songobj: dict, title: str) -> tuple:
                            f'<beat-unit>quarter</beat-unit><per-minute>{int(round(bpm))}</per-minute>'
                            '</metronome></direction-type>'
                            f'<sound tempo="{int(round(bpm))}"/></direction>')
+            if credit_line:
+                # 调性/变调夹说明挂在第 1 小节上方的 words 上：
+                #   · credit-words 的 default-x/y 在 MuseScore 里飘到右上页眉（实测）
+                #   · movement-title 会把 work-title 顶掉，只显示副标题（实测）
+                #   · 谱面内的 direction/words 位置确定，最稳
+                out.append('      <direction placement="above"><direction-type>'
+                           f'<words font-size="9">{_psv_esc(credit_line)}</words>'
+                           '</direction-type></direction>')
 
         def emit_harmony(at: int):
             """在指定单位位置输出和弦记号（同一和弦连续不重复标注）。"""
             nonlocal n_chord, prev_chord
             ch = chords.get(at)
-            if not ch or ch == prev_chord:
+            if not ch:
+                return
+            ch = _transpose_chord(ch, transpose)     # 与官方指法图统一调性
+            if ch == prev_chord:
                 return
             pc = _psv_parse_chord(ch)
             if not pc:
@@ -1602,18 +1659,72 @@ def _pulu_chord_musicxml(songobj: dict, title: str) -> tuple:
     xml = '\n'.join(head + body + tail) + '\n'
     stat = {'measures': len(body), 'notes': n_note, 'lyrics': n_lyr,
             'chords': n_chord, 'bps': bps, 'bpm': round(bpm, 1),
-            'fifths': fifths, 'capo': capo, 'carried': n_carry}
+            'fifths': fifths, 'capo': capo, 'carried': n_carry,
+            'key': key_name, 'transpose': transpose}
     return xml, stat
 
 
+def _pulu_chord_page_url(input_str: str, info: dict, smart: dict, sheet_type: str) -> str:
+    """定位弹唱谱页面并钉死 sheetType（1=吉他视图 2=尤克里里视图）。
+
+    优先用**用户实际分享的链接**（所见即所得），没有才退到接口给的 jump_url。
+    """
+    base = ''
+    if 'smartguitar' in (input_str or '').lower():
+        base = input_str
+    if not base:
+        base = (info.get('jump_url') or smart.get('jump_url') or '').strip()
+    if not base:
+        return ''
+    if re.search(r'(?<=[?&])sheetType=\d+', base):
+        base = re.sub(r'(?<=[?&])sheetType=\d+', f'sheetType={sheet_type}', base)
+    else:
+        base += ('&' if '?' in base else '?') + f'sheetType={sheet_type}'
+    return base
+
+
 def _pulu_chord_path(input_str: str, output_dir: str, custom: str = '', kind: str = 'guitar') -> str:
-    """弹唱谱资源 → 和弦节奏谱 PDF（吉他和尤克里里共用同一份数据）。"""
+    """弹唱谱资源 → 和弦节奏谱 PDF（吉他 6 弦 / 尤克里里 4 弦）。
+
+    ⚠️ 两档的**和弦数据完全同源**（酷狗 `_1_` 弹唱谱的 `noteArray` 恒空，
+    页面也不画 TAB，只有「节奏型」视图）—— 若只换文件名后缀，两档产物逐项相同
+    （实测同为 90687 字节 / 104 小节 / 115 和弦 / 355 歌词），那就是拿名字骗人。
+
+    两档唯一的真实差异在酷狗页面的「全曲和弦」指法图：sheetType=1 是 6 弦、
+    sheetType=2 是 4 弦。故本函数抓取官方矢量指法图，作为附件页并入成品，
+    两档才名副其实；同时按页面谱头参数（如「C 调 + 变调夹 2 品」）整体移调，
+    保证谱面和弦名与指法图同一套调性。
+    """
     cfg = _pulu_sheet_kind(kind)
     opern_id, js, data, info = _pulu_resolve_opern(input_str, kind)
     smart = data.get('smart_opern_info') or {}
     song = (data.get('song_name') or '').strip() or (info.get('song_name') or '').strip() or '酷狗曲谱'
     singer = (data.get('singer_name') or '').strip() or (info.get('singer_name') or '').strip()
+    sheet_type = '2' if kind == 'ukulele' else '1'
     print(f"[pulu] 曲名={song} · 歌手={singer or '-'} · 谱种={cfg['label']} · opern={opern_id}")
+
+    ms = find_musescore()
+    if not ms:
+        raise ValueError(
+            "未找到 MuseScore（曲谱排版引擎，免费开源）。\n"
+            "请在软件「设置 → 运行环境」里点「帮我装好」，或手动安装 MuseScore 4。")
+
+    # ① 先抓页面：官方指法图 + 谱头参数（调性/变调夹决定后续移调）
+    diagrams, meta = {}, {}
+    page_url = _pulu_chord_page_url(input_str, info, smart, sheet_type)
+    if page_url:
+        try:
+            import chord_diagram as _cd
+            diagrams = _cd.fetch_diagrams(page_url, _pulu_find_edge, _CdpWs,
+                                          _PSV_MOBILE_UA, sheet_type=sheet_type)
+            meta = diagrams.get('meta') or {}
+            if diagrams.get('chords'):
+                print(f"[pulu] 官方指法图：{len(diagrams['chords'])} 个和弦 · "
+                      f"{meta.get('instrument') or '-'} · {meta.get('key') or '?'} 调"
+                      + (f" · 变调夹 {meta['capo']} 品" if meta.get('capo') else '')
+                      + (f" · 原调 {meta['original']}" if meta.get('original') else ''))
+        except Exception as e:
+            print(f"[pulu] 指法图抓取失败（不影响出谱）：{str(e)[:100]}")
 
     # 三个直链分别对应 基础 / 原调 / 简化 三份和弦数据；默认取 basis（谱面完整度最高）
     url = ''
@@ -1625,12 +1736,6 @@ def _pulu_chord_path(input_str: str, output_dir: str, custom: str = '', kind: st
     if not url:
         raise ValueError("接口未给出和弦谱数据直链（basis/forward/simple_opern_file 全空）。")
 
-    ms = find_musescore()
-    if not ms:
-        raise ValueError(
-            "未找到 MuseScore（曲谱排版引擎，免费开源）。\n"
-            "请在软件「设置 → 运行环境」里点「帮我装好」，或手动安装 MuseScore 4。")
-
     tmpdir = tempfile.mkdtemp(prefix="pulu_chord_")
     try:
         raw = _pulu_download(url)
@@ -1641,12 +1746,29 @@ def _pulu_chord_path(input_str: str, output_dir: str, custom: str = '', kind: st
         songobj = json.loads(sm[0]) if isinstance(sm[0], str) else sm[0]
 
         raw_tone = songobj.get('songTone') or songobj.get('songOriginalTone') or '?'
-        xml, st = _pulu_chord_musicxml(songobj, custom or song)
+        # ② 移调：跟随页面谱头（数据层是原调 D，页面给吉他手看的是 C 调 + capo 2）
+        tone_pc = _pc_of(raw_tone)
+        page_pc = _PC_INDEX.get((meta.get('key') or '').strip())
+        transpose = 0
+        if tone_pc is not None and page_pc is not None and page_pc != tone_pc:
+            transpose = _shortest_transpose(tone_pc, page_pc)
+        credit = ''
+        if transpose:
+            shown = _PC_SHARP[(tone_pc + transpose) % 12]
+            bits = [f'按 {shown} 调指法']
+            if meta.get('capo'):
+                bits.append(f'变调夹 {meta["capo"]} 品')
+            if meta.get('original'):
+                bits.append(f'原调 {meta["original"]}')
+            credit = ' · '.join(bits)
+
+        xml, st = _pulu_chord_musicxml(songobj, custom or song,
+                                       transpose=transpose, credit_line=credit)
         if not xml:
             raise ValueError("和弦谱数据无有效拍序列（beatArray 为空），无法排版。")
         print(f"[pulu] 和弦谱：{st['measures']} 小节 · {st['bps']}/4 · BPM {st['bpm']} · "
-              f"调 {raw_tone}（fifths={st['fifths']}）· 和弦 {st['chords']} · 歌词 {st['lyrics']}"
-              + (f" · 变调夹 {st['capo']} 品" if st['capo'] else '')
+              f"原调 {raw_tone} → 输出 {st['key']} 调（{transpose:+d} 半音，fifths={st['fifths']}）"
+              f" · 和弦 {st['chords']} · 歌词 {st['lyrics']}"
               + (f" · 跨小节顺接 {st['carried']}" if st['carried'] else ''))
         if st['chords'] == 0:
             raise ValueError("该谱未解析出任何和弦记号，可能不是弹唱谱资源。")
@@ -1665,6 +1787,28 @@ def _pulu_chord_path(input_str: str, output_dir: str, custom: str = '', kind: st
         print(f"[pulu] 自检：PDF 汉字={cn}")
         if cn == 0 and st['lyrics'] > 0:
             raise ValueError("自检未通过：PDF 中未检出中文（中文字体渲染失败）")
+
+        # ③ 附件页：官方和弦指法表（吉他 6 弦 / 尤克里里 4 弦）—— 两档由此刻真正区分
+        if diagrams.get('chords'):
+            try:
+                import chord_diagram as _cd
+                diag_pdf = os.path.join(tmpdir, 'chords.pdf')
+                if _cd.render_diagram_pdf(diagrams['chords'], custom or song, singer,
+                                          meta, diag_pdf, _pulu_find_edge, _CdpWs):
+                    merged = os.path.join(tmpdir, 'merged.pdf')
+                    if _cd.merge_pdf_front(out, diag_pdf, merged):
+                        import shutil as _sh
+                        _sh.copyfile(merged, out)
+                        print(f"[pulu] ✅ 已附加「全曲和弦指法（{meta.get('instrument') or ''}"
+                              f"{'4' if kind == 'ukulele' else '6'} 弦）」"
+                              f"共 {len(diagrams['chords'])} 个和弦")
+                    else:
+                        print("[pulu] ⚠ 指法表合并失败，成品仅含谱面")
+                else:
+                    print("[pulu] ⚠ 指法表 PDF 渲染失败，成品仅含谱面")
+            except Exception as e:
+                print(f"[pulu] ⚠ 指法表附加失败（不影响谱面）：{str(e)[:100]}")
+
         print(f"✅ PDF 已生成：{out}（{os.path.getsize(out)} 字节 · {cfg['label']}）")
         return out
     finally:

@@ -93,6 +93,12 @@ def main():
         n_py = _add_tree(z, PY_DIST, "python_dist")
         print(f"[2/5] python_dist/ 已入包（{n_py} 文件）...")
         z.write(SCRIPT, "sheet_pipeline.py")
+        for _extra in ("jianpu_render.py", "chord_diagram.py"):
+            _src = os.path.join(ROOT, _extra)
+            if os.path.isfile(_src):
+                z.write(_src, _extra)
+            else:
+                print(f"[WARN] 未找到 {_extra}（对应谱种将不可用）")
         if os.path.isfile(LIB_OPS):
             z.write(LIB_OPS, "library_ops.py")
         else:
