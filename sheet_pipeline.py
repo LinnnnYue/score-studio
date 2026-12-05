@@ -1233,10 +1233,13 @@ PULU_WANT_LEVEL = '2'          # 主上钦定：只要 Medium 档（无此档时
 # 小提琴与钢琴同源于 _5_（裁 / 不裁声部）；简谱源自 _7_；吉他/尤克里里同源于 _1_
 #（酷狗侧没有独立的尤克里里资源——四线谱只是前端把同一份和弦数据换了个画法）。
 PULU_SHEET_KINDS = {
-    'violin':  {'label': '小提琴单行',   'inst': '5', 'mode': 'staff', 'suffix': '小提琴'},
-    'piano':   {'label': '钢琴大谱表',   'inst': '5', 'mode': 'staff', 'suffix': '钢琴'},
-    'jianpu':  {'label': '简谱功能谱',   'inst': '7', 'mode': 'staff', 'suffix': '简谱'},
-    'guitar':  {'label': '吉他和弦谱',   'inst': '1', 'mode': 'chord', 'suffix': '吉他'},
+    'violin':  {'label': '小提琴单行',   'inst': '5', 'mode': 'staff',  'suffix': '小提琴'},
+    'piano':   {'label': '钢琴大谱表',   'inst': '5', 'mode': 'staff',  'suffix': '钢琴'},
+    # 简谱：酷狗 _7_ 资源的数据层是五线谱（osmdScoreType="functional"），
+    # 交 MuseScore 只会排出五线谱。故单独走 jianpu 模式，由 jianpu_render
+    # 把 MusicXML 翻译成真正的数字简谱（1-7 + 减时线 + 八度点）。
+    'jianpu':  {'label': '数字简谱',     'inst': '7', 'mode': 'jianpu', 'suffix': '简谱'},
+    'guitar':  {'label': '吉他和弦谱',   'inst': '1', 'mode': 'chord',  'suffix': '吉他'},
     'ukulele': {'label': '尤克里里和弦谱', 'inst': '1', 'mode': 'chord', 'suffix': '尤克里里'},
 }
 PULU_WANT_SHEET = 'violin'     # 默认：小提琴单行（主上自己的用途）；前端设置可覆盖
@@ -1413,13 +1416,28 @@ def _pulu_resolve_opern(input_str: str, kind: str):
                 print(f"[pulu] ✓ 命中 {oid}（{info.get('opern_name') or '-'}）")
                 return oid, js, data, info
 
-    # 唯一例外：目标就是简谱，而用户贴的链接恰好就是简谱资源
+    # ── 简谱兜底：_7_ 资源号无法推断时，退用 _5_ 独奏谱的旋律 ──
+    #   简谱本就是「五线谱 → 首调唱名」的翻译，只要 MusicXML 有旋律就能出简谱。
+    #   故不再受 _7_ 那个外部资源号（如 330060）的限制：贴任意酷狗链接都能出简谱。
+    if want_inst == '7' and song_id.isdigit():
+        print(f"[pulu] 未找到 _7_ 简谱资源 → 改用 _5_ 独奏谱旋律生成简谱")
+        for b in ('0', '1', '2'):
+            oid = f"{song_id}_5_{b}"
+            try:
+                js = _pulu_fetch(oid, '5', timeout=8)
+            except Exception:
+                continue
+            data = js.get('data') or {}
+            info = data.get('opern_info') or {}
+            if info and info.get('opern_level_file'):
+                print(f"[pulu] ✓ 命中 {oid}（{info.get('opern_name') or '-'}）→ 将译为数字简谱")
+                return oid, js, data, info
+
     if cur and cur_inst == want_inst:
         raise ValueError(f"该曲在酷狗侧没有「{cfg['label']}」资源。")
     raise ValueError(
         f"该曲在酷狗侧没有「{cfg['label']}」资源。\n"
-        f"（目标乐器号 _ {want_inst} _，已枚举 {song_id}_1..8_0..2）\n"
-        "提示：简谱（级数功能谱）的资源号无法从曲目推断，需直接粘贴简谱分享链接。")
+        f"（目标乐器号 _ {want_inst} _，已枚举 {song_id}_1..8_0..2）")
 
 
 # 时值 → MusicXML <type>（divisions 固定 4，即每四分音符 4 份）
@@ -3055,13 +3073,8 @@ def process_pulu(input_str: str, output_dir: str, custom: str = "",
     singer = (data.get('singer_name') or '').strip()
     print(f"[pulu] 曲名={song} · 歌手={singer or '-'} · 档位={level}")
 
-    ms = find_musescore()
-    if not ms:
-        raise ValueError(
-            "未找到 MuseScore（曲谱排版引擎，免费开源）。\n"
-            "请先安装 MuseScore 4：https://musescore.org/zh-hans/download\n"
-            "装好后本软件会自动识别，无需配置；也可用环境变量 SCORE_MUSESCORE 指定路径。")
-    print(f"[pulu] 排版引擎：{ms}")
+    # 注意：MuseScore 的可用性检查延后到「确认要走五线谱排版」之后再做 ——
+    # 简谱档由浏览器渲染，不依赖 MuseScore，没装排版引擎的机器也能出简谱。
 
     tmpdir = tempfile.mkdtemp(prefix="pulu_")
     try:
@@ -3071,7 +3084,7 @@ def process_pulu(input_str: str, output_dir: str, custom: str = "",
         if raw_bytes[:4] == b'KQPU':
             print("[pulu] 直链为加密格式（KQPU）→ 改从页面读取解密后的原始 MusicXML")
             # sheetType 决定页面渲染哪种谱面视图：3=五线谱（钢琴/独奏）4=简谱（级数）
-            want_st = '4' if cfg['mode'] == 'staff' and sheet_kind == 'jianpu' else '3'
+            want_st = '4' if sheet_kind == 'jianpu' else '3'
             _url = extract_url(input_str)
             # ⚠ opernid 必须同步换成**本次实际使用的资源**：跨谱种时（如贴简谱链接却要
             #   钢琴谱）沿用原链接的 opernid，页面仍会加载旧资源，取回的还是原谱种数据。
@@ -3092,6 +3105,40 @@ def process_pulu(input_str: str, output_dir: str, custom: str = "",
 
         if '<score-partwise' not in raw and '<score-timewise' not in raw:
             raise ValueError("下载到的内容不是 MusicXML（酷狗直链有时效，可能已过期，请重试）")
+
+        # ── 数字简谱：由 jianpu_render 把五线谱数据翻译成 1-7 简谱 ──
+        # 酷狗 _7_ 资源的数据层是五线谱（osmdScoreType="functional"，
+        # work-title 直写 "Piano Function Score (Simplified)"，双谱表 G2+F4），
+        # 交给 MuseScore 只能排出五线谱。要让「选简谱就出简谱」名副其实，
+        # 唯一的路是自行渲染：解析 MusicXML → 首调唱名 → HTML → 浏览器打印 PDF。
+        if cfg['mode'] == 'jianpu':
+            import jianpu_render as _jp
+            stem = f"{song}-{singer}" if singer else song
+            os.makedirs(output_dir, exist_ok=True)
+            out = os.path.join(output_dir, safe_name(f"{stem}-{cfg['suffix']}") + ".pdf")
+            st = _jp.musicxml_to_jianpu_pdf(
+                raw, out, custom or song, subtitle=singer,
+                find_edge=_pulu_find_edge, cdp_ws_cls=_CdpWs,
+                measures_per_system=3)
+            # 自检：时值完整 + 歌词无损 + 汉字渲染正常
+            cn = _pdf_cjk_count(out)
+            print(f"[pulu] 简谱自检：调号 1={st['key']} · {st['beats']} · BPM {st['bpm']} · "
+                  f"小节={st['measures']} 音符={st['notes']} 歌词={st['lyrics']} PDF汉字={cn}")
+            if st['lyrics'] == 0:
+                print("[pulu] ⚠ 未提取到歌词（该谱可能本就没有对轴歌词）")
+            if cn == 0:
+                raise ValueError("自检未通过：简谱 PDF 中未检出任何中文（字体渲染失败）")
+            print(f"✅ PDF 已生成：{out}（{os.path.getsize(out)} 字节 · 酷狗 {level} · "
+                  f"{cfg['label']}）")
+            return out
+
+        ms = find_musescore()
+        if not ms:
+            raise ValueError(
+                "未找到 MuseScore（曲谱排版引擎，免费开源）。\n"
+                "请先安装 MuseScore 4：https://musescore.org/zh-hans/download\n"
+                "装好后本软件会自动识别，无需配置；也可用环境变量 SCORE_MUSESCORE 指定路径。")
+        print(f"[pulu] 排版引擎：{ms}")
 
         x, n_osmd = _pulu_strip_osmd(raw)      # 必须在写盘前删：交付件要能被 MuseScore 直接打开
         x, n_pedal = _pulu_strip_pedal(x)

@@ -1,0 +1,679 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""MusicXML → 数字简谱（Numbered Musical Notation）渲染器。
+
+为什么需要这个模块
+------------------
+酷狗的「简谱」资源（`_7_*`）其实不是数字简谱：数据层是 `osmdScoreType="functional"`
+的五线谱 MusicXML（`work-title` 直写 "Piano Function Score (Simplified)"，双谱表 G2+F4，
+零 `unpitched`、零数字谱标记）。交给 MuseScore 排版只会得到五线谱，
+所以「选简谱出简谱」这件事无法靠换参数实现，只能自己从五线谱数据翻译成简谱。
+
+实现要点（中国标准简谱记法）
+--------------------------
+· 首调唱名 1-7，调号由 `<fifths>` 推出（如 fifths=2 → 1=D）
+· 时值：四分未修饰；二分右侧加一条横线；全音符右侧加三条；
+        八分下加一横、十六分下加两横；附点写在数字右侧
+· 八度：高八度在数字上方加点，低八度在下方加点（几个八度几个点）
+· 休止符记 0；延音（tie）合并时值，避免同一音被重复唱出
+· 变音记号（# / b）写在数字左上
+· 歌词按音符对齐排在下方，段落标记（前奏/副歌A…）标在小节起始
+
+渲染路径
+--------
+生成 HTML（CSS 精确控制减时线 / 八度点 / 附点位置）→ 复用管线已有的无头 Edge
+CDP `Page.printToPDF` 输出矢量 PDF。不引入任何新依赖。
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import json
+import time
+import base64
+import shutil
+import tempfile
+import subprocess
+
+# ---------------------------------------------------------------------------
+# 乐理常量
+# ---------------------------------------------------------------------------
+
+_SEMI = {'C': 0, 'D': 2, 'E': 4, 'F': 5, 'G': 7, 'A': 9, 'B': 11}
+
+# fifths → 大调主音 pitch class（-7=Cb … 0=C … 7=C#）
+_FIFTHS_TONIC = {
+    -7: 11, -6: 6, -5: 10, -4: 3, -3: 8, -2: 1, -1: 5,
+    0: 0, 1: 7, 2: 2, 3: 9, 4: 4, 5: 11, 6: 6, 7: 1,
+}
+
+# fifths → 简谱调号字符串（1=X）
+_FIFTHS_NAME = {
+    -7: 'bC', -6: 'bG', -5: 'bD', -4: 'bA', -3: 'bE', -2: 'bB', -1: 'F',
+    0: 'C', 1: 'G', 2: 'D', 3: 'A', 4: 'E', 5: 'B', 6: '#F', 7: '#C',
+}
+
+# 相对主音的半音数 → (级数, 默认变音)。自然音阶优先，调外音再按 alter 方向定 #/b
+_PC_NATURAL = {0: (1, ''), 2: (2, ''), 4: (3, ''), 5: (4, ''),
+               7: (5, ''), 9: (6, ''), 11: (7, '')}
+_PC_ALTERED = {1: (1, '#'), 3: (2, '#'), 6: (4, '#'), 8: (5, '#'), 10: (7, 'b')}
+_PC_ALTERED_FLAT = {1: (2, 'b'), 3: (3, 'b'), 6: (5, 'b'), 8: (6, 'b'), 10: (7, 'b')}
+
+# <type> → 以四分音符为 1 的拍数
+_TYPE_BEATS = {
+    'breve': 8.0, 'whole': 4.0, 'half': 2.0, 'quarter': 1.0,
+    'eighth': 0.5, '16th': 0.25, '32nd': 0.125, '64th': 0.0625,
+}
+
+_EPS = 1e-6
+
+
+# ---------------------------------------------------------------------------
+# 工具
+# ---------------------------------------------------------------------------
+
+def _esc(s: str) -> str:
+    return (s or '').replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+
+
+def strip_lyric_prefix(s: str) -> str:
+    """剥离酷狗歌词里的段落前缀：`s1:曾` → `曾`。"""
+    if not s:
+        return ''
+    return re.sub(r'^s\d+:\s*', '', s).strip()
+
+
+def fifths_to_key_name(fifths: int) -> str:
+    return _FIFTHS_NAME.get(int(fifths), 'C')
+
+
+# ---------------------------------------------------------------------------
+# 时值 → 简谱记法
+# ---------------------------------------------------------------------------
+
+def beats_to_jp(beats: float):
+    """拍数 → (右侧横线数, 下方减时线数, 附点数)。
+
+    标准简谱：右侧每条短横线延长一个四分音符时值；
+    下方横线数表示减时（1 条=八分，2 条=十六分，3 条=三十二分）。
+    """
+    b = round(float(beats), 4)
+    if b <= 0:
+        return (0, 0, 0)
+
+    if b >= 4 - _EPS:                                  # 全音符及以上
+        return (int(round(b)) - 1, 0, 0)
+    if abs(b - 3.0) < _EPS:                             # 附点二分
+        return (1, 0, 1)
+    if abs(b - 2.0) < _EPS:                             # 二分
+        return (1, 0, 0)
+    if abs(b - 1.5) < _EPS:                             # 附点四分
+        return (0, 0, 1)
+    if abs(b - 1.0) < _EPS:                             # 四分（裸数字）
+        return (0, 0, 0)
+    if abs(b - 0.75) < _EPS:                            # 附点八分
+        return (0, 1, 1)
+    if abs(b - 0.5) < _EPS:                             # 八分
+        return (0, 1, 0)
+    if abs(b - 0.375) < _EPS:                           # 附点十六分
+        return (0, 2, 1)
+    if abs(b - 0.25) < _EPS:                            # 十六分
+        return (0, 2, 0)
+    if abs(b - 0.1875) < _EPS:
+        return (0, 3, 1)
+    if abs(b - 0.125) < _EPS:                           # 三十二分
+        return (0, 3, 0)
+
+    # 非常规时值：按最接近的、能用「右侧横线 + 减时线」表达的写法降级
+    if b > 4:
+        return (int(b) - 1, 0, 0)
+    if b > 2:
+        return (1, 0, 1)
+    if b > 1:
+        return (0, 0, 1)
+    if b > 0.5:
+        return (0, 1, 1)
+    if b > 0.25:
+        return (0, 2, 1)
+    return (0, 3, 0)
+
+
+# ---------------------------------------------------------------------------
+# 音高 → 简谱级数
+# ---------------------------------------------------------------------------
+
+def pitch_to_degree(step: str, alter: float, octave: int, fifths: int):
+    """绝对音高 → (级数 1-7, 变音记号 '', 八度偏移 int)。
+
+    八度偏移以「主音落在 MIDI 60-71 区间」的那个 do 为 0 基准。
+    """
+    midi = (int(octave) + 1) * 12 + _SEMI.get(step.upper(), 0) + int(round(float(alter or 0)))
+    tonic_pc = _FIFTHS_TONIC.get(int(fifths), 0)
+    base = 60 + ((tonic_pc - 60) % 12)          # 该调 do 的 MIDI（落在 60..71）
+    rel = midi - base
+    oct_shift = rel // 12
+    pc_rel = rel % 12
+
+    if pc_rel in _PC_NATURAL:
+        deg, acc = _PC_NATURAL[pc_rel]
+    elif pc_rel in _PC_ALTERED:
+        deg, acc = _PC_ALTERED[pc_rel]
+        # 原始 alter 为负（降号）且该位置存在等价的降号写法时，改用降号更符合习惯
+        if (alter or 0) < 0 and pc_rel in _PC_ALTERED_FLAT:
+            deg, acc = _PC_ALTERED_FLAT[pc_rel]
+    else:
+        deg, acc = 1, ''
+    return deg, acc, int(oct_shift)
+
+
+# ---------------------------------------------------------------------------
+# MusicXML 解析
+# ---------------------------------------------------------------------------
+
+def _first_part(body: str) -> str:
+    """取第一个 <part> 内部（简谱只排主旋律，伴奏声部不参与）。"""
+    m = re.search(r'<part\s+id="[^"]*"\s*>(.*?)</part>', body, re.S)
+    return m.group(1) if m else body
+
+
+def _measure_blocks(part_xml: str):
+    """按出现顺序返回 [(number, inner_xml), ...]。"""
+    return re.findall(r'<measure\b[^>]*number="([^"]*)"[^>]*>(.*?)</measure>',
+                      part_xml, re.S)
+
+
+def _split_measures(part_xml: str):
+    """无 number 属性的兜底切分。"""
+    out = []
+    for i, m in enumerate(re.finditer(r'<measure\b[^>]*>(.*?)</measure>', part_xml, re.S)):
+        out.append((str(i + 1), m.group(1)))
+    return out
+
+
+def parse_musicxml(xml: str) -> dict:
+    """MusicXML → 简谱数据模型。
+
+    返回 {key_fifths, key_name, beats, beat_type, bpm, title, measures:[...]}
+    每个 measure = {number, rehearsal, notes:[...]}
+    每个 note = {deg, acc, oct, right, under, dots, is_rest, lyric, tie}
+    """
+    # ── 全局属性（取第一个 attributes 块，转调情况极少且简谱只取主调）──
+    fifths = 0
+    m = re.search(r'<fifths>\s*(-?\d+)\s*</fifths>', xml)
+    if m:
+        fifths = int(m.group(1))
+    beats, beat_type = 4, 4
+    m = re.search(r'<beats>\s*(\d+)\s*</beats>\s*<beat-type>\s*(\d+)\s*</beat-type>', xml)
+    if m:
+        beats, beat_type = int(m.group(1)), int(m.group(2))
+    bpm = 0.0
+    m = re.search(r'<per-minute>\s*([\d.]+)\s*</per-minute>', xml)
+    if m:
+        try:
+            bpm = float(m.group(1))
+        except Exception:
+            bpm = 0.0
+    title = ''
+    m = re.search(r'<work-title>\s*([^<]*)\s*</work-title>', xml)
+    if m:
+        title = m.group(1).strip()
+
+    # divisions：把 duration 换算成拍数用
+    divisions = 1
+    m = re.search(r'<divisions>\s*(\d+)\s*</divisions>', xml)
+    if m:
+        divisions = max(1, int(m.group(1)))
+    quarter_div = divisions * 4.0 / float(beat_type) if beat_type else float(divisions)
+
+    body = _first_part(xml)
+    measures_raw = _measure_blocks(body) or _split_measures(body)
+
+    measures = []
+    for num, inner in measures_raw:
+        rehearsal = ''
+        rm = re.search(r'<rehearsal[^>]*>([^<]*)</rehearsal>', inner)
+        if rm:
+            rehearsal = rm.group(1).strip()
+
+        notes = []
+        for nm in re.finditer(r'<note[ >/](?:(?!</note>).)*?</note>', inner, re.S):
+            blk = nm.group(0)
+
+            is_rest = '<rest' in blk
+            # 和弦音（<chord/>）在同一拍叠置，简谱主旋律只保留第一个
+            if '<chord/>' in blk:
+                continue
+
+            # 时值：用 duration（权威值，**已含附点**），无则按 <type> 推算
+            dur_beats = 0.0
+            dm = re.search(r'<duration>\s*([\d.]+)\s*</duration>', blk)
+            if dm:
+                try:
+                    dur_beats = float(dm.group(1)) / quarter_div
+                except Exception:
+                    dur_beats = 0.0
+            if dur_beats <= 0:
+                tm = re.search(r'<type>\s*([^<]+?)\s*</type>', blk)
+                dur_beats = _TYPE_BEATS.get(tm.group(1) if tm else 'quarter', 1.0)
+                # 仅在此兜底分支才按 <dot> 补时值：duration 已含附点，再乘会让附点音符翻倍
+                for _ in range(len(re.findall(r'<dot\s*/?>', blk))):
+                    dur_beats *= 1.5
+
+            right, under, dot_mark = beats_to_jp(dur_beats)
+
+            lyric = ''
+            lm = re.search(r'<lyric[^>]*>.*?<text>\s*([^<]*)\s*</text>.*?</lyric>', blk, re.S)
+            if lm:
+                lyric = strip_lyric_prefix(lm.group(1))
+
+            # tie 必须记成**两个独立布尔**：链中继音符同时带 start+stop
+            # （本谱 108 个 tie 事件里有 14 个是中继）。若只存单一状态，
+            # 中继会被记成 start 而让父链在此断掉，导致同一音重复记谱。
+            t_start = bool(re.search(r'<tie\s+type="start"', blk)
+                           or re.search(r'<tied\s+type="start"', blk))
+            t_stop = bool(re.search(r'<tie\s+type="stop"', blk)
+                          or re.search(r'<tied\s+type="stop"', blk))
+
+            if is_rest:
+                notes.append({'deg': 0, 'acc': '', 'oct': 0,
+                              'right': right, 'under': under, 'dots': dot_mark,
+                              'is_rest': True, 'lyric': lyric,
+                              'tie_start': False, 'tie_stop': False,
+                              'beats': round(dur_beats, 4)})
+                continue
+
+            sm = re.search(r'<step>\s*([A-Ga-g])\s*</step>', blk)
+            om = re.search(r'<octave>\s*(\d+)\s*</octave>', blk)
+            am = re.search(r'<alter>\s*(-?[\d.]+)\s*</alter>', blk)
+            if not sm or not om:
+                continue
+            deg, acc, oct_shift = pitch_to_degree(
+                sm.group(1), float(am.group(1)) if am else 0.0,
+                int(om.group(1)), fifths)
+            notes.append({'deg': deg, 'acc': acc, 'oct': oct_shift,
+                          'right': right, 'under': under, 'dots': dot_mark,
+                          'is_rest': False, 'lyric': lyric,
+                          'tie_start': t_start, 'tie_stop': t_stop,
+                          'beats': round(dur_beats, 4)})
+
+        measures.append({'number': num, 'rehearsal': rehearsal, 'notes': notes})
+
+    # ── 合并延音：**只在同小节内**做 ──
+    #   踩坑记录：曾把合并提升到跨小节全局，结果每个小节时值被破坏
+    #   （链头所在小节吞掉后续小节的音符，后续小节变成 1 拍甚至空白）。
+    #   简谱中跨小节的长音本就在小节线两侧分别书写，故不合并。
+    for m in measures:
+        notes = m['notes']
+
+        def _same_pitch(a, b):
+            return (a.get('deg') == b.get('deg')
+                    and a.get('acc') == b.get('acc')
+                    and a.get('oct') == b.get('oct')
+                    and not a.get('is_rest') and not b.get('is_rest'))
+
+        merged = []
+        i = 0
+        while i < len(notes):
+            n = notes[i]
+            if n.get('tie_start'):
+                total = n['beats']
+                j = i + 1
+                while j < len(notes):
+                    nxt = notes[j]
+                    if nxt.get('tie_stop') and _same_pitch(n, nxt):
+                        total += nxt['beats']
+                        j += 1
+                        if nxt.get('tie_start'):
+                            continue          # 链中继：继续吞
+                        break                 # 链尾
+                    break                     # 不同音高或有间隔 → 本条链在此截止
+                nm2 = dict(n)
+                nm2['beats'] = round(total, 4)
+                nm2['right'], nm2['under'], nm2['dots'] = beats_to_jp(total)
+                nm2['tie_start'] = False
+                nm2['tie_stop'] = False
+                merged.append(nm2)
+                i = j
+                continue
+            if n.get('tie_stop'):
+                n = dict(n)
+                n['tie_stop'] = False
+            merged.append(n)
+            i += 1
+        m['notes'] = merged
+
+    # ── 时值自检：每小节总拍数应等于拍号的 beats ──
+    #   任何缺失都意味着音符被吞掉，必须暴露出来而不是静默出谱。
+    expect = float(beats)
+    bad = []
+    for m in measures:
+        tot = sum(float(n.get('beats') or 0) for n in m['notes'])
+        if abs(tot - expect) > 0.26:      # 容忍浮点与末音不完整记谱
+            bad.append((m['number'], round(tot, 2), len(m['notes'])))
+    if bad:
+        print(f"[jianpu] ⚠ 时值异常小节 {len(bad)}/{len(measures)}（应为 {expect:g} 拍）："
+              f"{bad[:6]}")
+
+    return {
+        'beat_anomalies': bad,
+        'key_fifths': fifths,
+        'key_name': fifths_to_key_name(fifths),
+        'beats': beats,
+        'beat_type': beat_type,
+        'bpm': bpm,
+        'title': title,
+        'measures': measures,
+    }
+
+
+# ---------------------------------------------------------------------------
+# HTML 渲染
+# ---------------------------------------------------------------------------
+
+_CSS = """
+@page { size: A4; margin: 14mm 12mm 12mm 12mm; }
+* { box-sizing: border-box; }
+body {
+  font-family: "Microsoft YaHei", "SimHei", "Noto Sans CJK SC", sans-serif;
+  color: #111; margin: 0;
+}
+.hd { text-align: center; margin-bottom: 10px; }
+.hd .t  { font-size: 19px; font-weight: 700; letter-spacing: 1px; }
+.hd .st { font-size: 11px; color: #444; margin-top: 4px; }
+.hd .st b { font-weight: 700; color: #111; }
+
+.sys { margin-bottom: 15px; page-break-inside: avoid; }
+.seg { font-size: 10.5px; color: #333; margin: 0 0 3px 2px;
+       border-left: 3px solid #999; padding-left: 6px; }
+
+/* 一行 = 若干小节横向平分整行宽度 */
+.bar { display: flex; align-items: flex-start; width: 100%;
+       margin-bottom: 10px; page-break-inside: avoid; }
+.bar .no { flex: 0 0 20px; font-size: 9px; color: #888; padding-top: 13px;
+           text-align: right; padding-right: 4px; }
+
+/* 单小节：撑满分配给它的宽度，内部音符按拍数比例分配 */
+.meas { flex: 1 1 0; display: flex; align-items: flex-start;
+        border-left: 1.6px solid #111; padding-left: 4px;
+        margin-right: 14px; min-width: 0; }
+.meas.last { border-right: 1.6px solid #111; padding-right: 4px; }
+
+.cell { position: relative; display: flex; flex-direction: column;
+        align-items: center; justify-content: flex-start;
+        min-width: 15px; padding: 0 1px; }
+.cell .top { height: 9px; }      /* 高八度点占位 */
+.cell .mid { display: flex; align-items: flex-start; height: 26px; }
+.cell .lyr { font-size: 10px; color: #111; height: 14px; line-height: 14px;
+             white-space: nowrap; }
+
+/* 数字主体 */
+.num { position: relative; font-size: 15.5px; line-height: 21px; font-weight: 600;
+       display: inline-block; min-width: 12px; text-align: center;
+       padding-bottom: 1px; }
+/* 减时线（下加横线）：绝对定位到数字正下方，逐条下移 */
+.num .under { position: absolute; left: -2px; right: -2px; top: 100%; }
+.num .under u { display: block; height: 0; border-top: 1.5px solid #111;
+                margin-top: 1.6px; }
+/* 右侧延长线（二分 / 全音符） */
+.num .right { display: inline-block; margin-left: 4px; font-size: 15.5px;
+              letter-spacing: 4px; }
+/* 八度点 */
+.odot { width: 3.2px; height: 3.2px; border-radius: 50%; background: #111;
+        margin: 0 auto; }
+.odot.up { margin-bottom: 1.8px; }
+.odot.dn { margin-top: 1.8px; }
+.dots-up { display: flex; flex-direction: column; align-items: center;
+           justify-content: flex-end; height: 9px; }
+.dots-dn { display: flex; flex-direction: column; align-items: center;
+           height: 7px; }
+/* 变音记号 */
+.acc { font-size: 11px; position: absolute; left: -5px; top: -4px; font-weight: 700; }
+/* 附点 */
+.dotr { font-size: 13px; margin-left: 1px; font-weight: 700; }
+
+.ft { text-align: center; font-size: 9px; color: #888; margin-top: 10px; }
+"""
+
+
+def _note_html(n: dict) -> str:
+    """单个音符 → 一个 cell 的 HTML。"""
+    up = max(0, int(n.get('oct') or 0))
+    dn = max(0, -int(n.get('oct') or 0))
+    dots_up = ''.join('<div class="odot up"></div>' for _ in range(up))
+    dots_dn = ''.join('<div class="odot dn"></div>' for _ in range(dn))
+
+    body = '0' if n.get('is_rest') else str(n.get('deg') or 1)
+    acc = '' if n.get('is_rest') else (n.get('acc') or '')
+    # 用正规乐谱符号而非字母 b / #（字母 b 会被误读成音名 si）
+    acc = {'#': '♯', 'b': '♭'}.get(acc, acc)
+
+    right_lines = int(n.get('right') or 0)
+    right = ''.join('<span>-</span>' for _ in range(right_lines))
+    # 简谱惯用：延长线写成「-」字符并以空格分隔
+    right_html = ''
+    if right_lines > 0:
+        right_html = ('<span class="right">' +
+                      ' '.join('-' for _ in range(right_lines)) + '</span>')
+
+    under_n = int(n.get('under') or 0)
+    under_html = ''
+    if under_n > 0:
+        under_html = ('<span class="under">' +
+                      ''.join('<u></u>' for _ in range(under_n)) + '</span>')
+
+    dot_html = '<span class="dotr">.</span>' if n.get('dots') else ''
+
+    acc_html = f'<span class="acc">{_esc(acc)}</span>' if acc else ''
+
+    # 宽度：按拍数开方压缩后分配（严格按拍数会让十六分音符窄到看不清，
+    # 按 0.5 次方压缩后 十六分:四分 ≈ 1:2，既区分时值又保证可读）
+    beats = float(n.get('beats') or 1.0)
+    grow = max(0.45, beats ** 0.5)
+
+    return (f'<div class="cell" style="flex:{grow:.2f} 1 0;">'
+            f'<div class="dots-up">{dots_up}</div>'
+            f'<div class="mid"><span class="num">{acc_html}{body}'
+            f'{dot_html}{under_html}{right_html}</span></div>'
+            f'<div class="dots-dn">{dots_dn}</div>'
+            f'<div class="lyr">{_esc(n.get("lyric") or "")}</div>'
+            f'</div>')
+
+
+def build_html(doc: dict, title: str = '', subtitle: str = '',
+               measures_per_system: int = 2) -> str:
+    """简谱数据模型 → 可打印 HTML。"""
+    mlist = doc.get('measures') or []
+    key_name = doc.get('key_name') or 'C'
+    bps, btype = doc.get('beats') or 4, doc.get('beat_type') or 4
+    bpm = doc.get('bpm') or 0
+
+    head = [f'<div class="hd"><div class="t">{_esc(title or doc.get("title") or "")}</div>']
+    meta = [f'1={_esc(key_name)}', f'{bps}/{btype}']
+    if bpm:
+        meta.append(f'♩={int(round(bpm))}')
+    if subtitle:
+        meta.append(_esc(subtitle))
+    head.append('<div class="st"><b>' + '</b> &nbsp;·&nbsp; <b>'.join(meta) + '</b></div>')
+    head.append('</div>')
+
+    systems = []
+    for si in range(0, len(mlist), measures_per_system):
+        chunk = mlist[si:si + measures_per_system]
+        seg = next((m.get('rehearsal') for m in chunk if m.get('rehearsal')), '')
+        head_html = f'<div class="seg">{_esc(seg)}</div>' if seg else ''
+        # 一行 = 一个 .bar，内含多个（小节号 + 小节内容），各小节平分行宽
+        inner = []
+        for k, m in enumerate(chunk):
+            cells = ''.join(_note_html(n) for n in m.get('notes') or [])
+            if not cells:
+                cells = '<div class="cell" style="flex:1 1 0;">&nbsp;</div>'
+            cls = 'meas last' if k == len(chunk) - 1 else 'meas'
+            inner.append(f'<div class="no">{_esc(m.get("number") or "")}</div>'
+                         f'<div class="{cls}">{cells}</div>')
+        systems.append('<div class="sys">' + head_html +
+                       '<div class="bar">' + ''.join(inner) + '</div></div>')
+
+    foot = '<div class="ft">Score Studio · 数字简谱</div>'
+    return ('<!DOCTYPE html><html><head><meta charset="utf-8">'
+            f'<style>{_CSS}</style></head><body>'
+            + ''.join(head) + ''.join(systems) + foot +
+            '</body></html>')
+
+
+# ---------------------------------------------------------------------------
+# HTML → PDF（复用无头 Edge CDP，不引入新依赖）
+# ---------------------------------------------------------------------------
+
+def html_to_pdf(html_path: str, pdf_path: str, find_edge, cdp_ws_cls,
+                timeout: float = 90.0) -> bool:
+    """用系统 Edge 无头模式把本地 HTML 打印成 PDF。
+
+    find_edge: 返回浏览器可执行文件路径的 callable
+    cdp_ws_cls: 已有的 _CdpWs 类（手写 RFC6455 WebSocket）
+    """
+    edge = find_edge()
+    if not edge:
+        raise RuntimeError("未找到可用于渲染的浏览器（需要 Microsoft Edge 或 Chrome）")
+
+    port = 56300 + (os.getpid() % 400)
+    profile = tempfile.mkdtemp(prefix="jp_pdf_")
+    abs_html = os.path.abspath(html_path)
+    abs_pdf = os.path.abspath(pdf_path)
+    os.makedirs(os.path.dirname(abs_pdf) or '.', exist_ok=True)
+
+    args = [edge, "--headless=new", "--disable-gpu", "--no-sandbox",
+            "--no-proxy-server", "--no-first-run", "--remote-allow-origins=*",
+            "--disable-extensions", "--window-size=900,1400",
+            "--remote-debugging-port=%d" % port,
+            "--user-data-dir=" + profile,
+            "file:///" + abs_html.replace('\\', '/')]
+
+    proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    import urllib.request as _ur
+    try:
+        target = None
+        for _ in range(80):
+            time.sleep(0.5)
+            try:
+                with _ur.urlopen("http://127.0.0.1:%d/json/list" % port, timeout=2) as rr:
+                    lst = json.loads(rr.read().decode("utf-8", "ignore"))
+                pages = [t for t in lst if t.get("type") == "page"
+                         and t.get("webSocketDebuggerUrl")]
+                if pages:
+                    target = pages[0]
+                    break
+            except Exception:
+                continue
+        if not target:
+            return False
+
+        ws = cdp_ws_cls(target["webSocketDebuggerUrl"], timeout=timeout)
+        try:
+            ws.call("Page.enable")
+            time.sleep(1.2)                      # 等字体与布局稳定
+            res = ws.call("Page.printToPDF", {
+                "printBackground": True,
+                "preferCSSPageSize": True,
+                "marginTop": 0.0, "marginBottom": 0.0,
+                "marginLeft": 0.0, "marginRight": 0.0,
+            })
+            # 注意：_CdpWs.call() 返回的已经是 result 本体，不要再套一层 ["result"]
+            data_b64 = (res or {}).get("data") or ""
+            if not data_b64:
+                return False
+            raw = base64.b64decode(data_b64)
+            if len(raw) < 1000:
+                return False
+            with open(abs_pdf, "wb") as f:
+                f.write(raw)
+            return True
+        finally:
+            try:
+                ws.close()
+            except Exception:
+                pass
+    finally:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        shutil.rmtree(profile, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 高层入口
+# ---------------------------------------------------------------------------
+
+def musicxml_to_jianpu_pdf(xml: str, pdf_path: str, title: str,
+                           subtitle: str = '', find_edge=None,
+                           cdp_ws_cls=None, keep_html: str = '',
+                           measures_per_system: int = 2) -> dict:
+    """MusicXML 文本 → 数字简谱 PDF。返回统计 dict；失败抛异常。"""
+    doc = parse_musicxml(xml)
+    n_meas = len(doc.get('measures') or [])
+    if n_meas == 0:
+        raise ValueError("简谱渲染失败：MusicXML 中未解析到任何小节")
+    html = build_html(doc, title=title, subtitle=subtitle,
+                      measures_per_system=measures_per_system)
+
+    tmpdir = tempfile.mkdtemp(prefix="jp_html_")
+    try:
+        hp = os.path.join(tmpdir, "jianpu.html")
+        with open(hp, "w", encoding="utf-8", newline="") as f:
+            f.write(html)
+        if keep_html:
+            try:
+                os.makedirs(os.path.dirname(os.path.abspath(keep_html)), exist_ok=True)
+                shutil.copyfile(hp, keep_html)
+            except Exception:
+                pass
+        ok = html_to_pdf(hp, pdf_path, find_edge, cdp_ws_cls)
+        if not ok:
+            raise ValueError("简谱 PDF 渲染失败（浏览器打印未产出文件）")
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    n_note = sum(1 for m in doc['measures'] for n in m['notes'] if not n.get('is_rest'))
+    n_lyr = sum(1 for m in doc['measures'] for n in m['notes'] if n.get('lyric'))
+    return {
+        'measures': n_meas,
+        'notes': n_note,
+        'lyrics': n_lyr,
+        'key': doc.get('key_name'),
+        'beats': f"{doc.get('beats')}/{doc.get('beat_type')}",
+        'bpm': doc.get('bpm'),
+        'size': os.path.getsize(pdf_path) if os.path.exists(pdf_path) else 0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 自测
+# ---------------------------------------------------------------------------
+
+if __name__ == '__main__':
+    import sys
+    if len(sys.argv) < 2:
+        print("用法：python jianpu_render.py <path/to/score.musicxml>")
+        print("  解析 MusicXML 并在终端打印各小节的首调唱名，用于核对换算是否正确。")
+        raise SystemExit(2)
+    p = sys.argv[1]
+    if not os.path.exists(p):
+        print(f"找不到测试文件：{p}")
+        raise SystemExit(1)
+    xml = open(p, encoding='utf-8').read()
+    doc = parse_musicxml(xml)
+    print(f"调号 1={doc['key_name']}  拍号 {doc['beats']}/{doc['beat_type']}  BPM {doc['bpm']}")
+    print(f"小节 {len(doc['measures'])}")
+    for m in doc['measures'][:3]:
+        line = []
+        for n in m['notes']:
+            deg = '0' if n['is_rest'] else str(n['deg'])
+            line.append(f"{n['acc']}{deg}"
+                        f"{'^' * max(0, n['oct'])}{'v' * max(0, -n['oct'])}"
+                        f"[r{n['right']}u{n['under']}d{n['dots']}]"
+                        f"{('/' + n['lyric']) if n['lyric'] else ''}")
+        print(f"  小节{m['number']} seg={m['rehearsal']!r}: " + ' '.join(line))
+    total = sum(1 for m in doc['measures'] for n in m['notes'])
+    lyr = sum(1 for m in doc['measures'] for n in m['notes'] if n['lyric'])
+    print(f"总音符 {total} / 歌词 {lyr}")

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Score Studio",
-  "version": "0.3.12",
+  "version": "0.3.13",
   "identifier": "com.scorestudio.app",
   "build": {
     "beforeBuildCommand": "npm run build",
@@ -31,7 +31,9 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": [
+      "nsis"
+    ],
     "windows": {
       "nsis": {
         "installMode": "perMachine"
@@ -39,6 +41,7 @@
     },
     "resources": {
       "../sheet_pipeline.py": "sheet_pipeline.py",
+      "../jianpu_render.py": "jianpu_render.py",
       "../library_ops.py": "library_ops.py",
       "resources/ccmz-engine": "ccmz-engine"
     },

@@ -49,3 +49,6 @@ _ui_shot.png
 _verify/
 _probe_*.xml
 _probe_*.json
+
+# 简谱试跑产物
+_jp_test/
