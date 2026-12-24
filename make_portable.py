@@ -13,15 +13,19 @@
 
 import os
 import sys
+import json
+from prepare_release import prepare
 import zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 EXE = os.path.join(ROOT, "src-tauri", "target", "release", "score-studio.exe")
-PY_DIST = os.path.join(ROOT, "python_dist")
+PY_DIST = os.path.join(ROOT, "src-tauri", "target", "py-runtime")
 SCRIPT = os.path.join(ROOT, "sheet_pipeline.py")
 LIB_OPS = os.path.join(ROOT, "library_ops.py")
-CCMZ_ENGINE = os.path.join(ROOT, "src-tauri", "resources", "ccmz-engine")
-ZIP_NAME = os.path.join(ROOT, "Score-Studio-Portable_x64.zip")
+CCMZ_ENGINE = os.path.join(ROOT, "src-tauri", "target", "web-runtime")
+with open(os.path.join(ROOT, "package.json"), encoding="utf8") as manifest:
+    VERSION = json.load(manifest)["version"]
+ZIP_NAME = os.path.join(ROOT, f"Score-Studio-Portable_{VERSION}_x64.zip")
 
 
 def fail(msg):
@@ -50,64 +54,28 @@ def _add_tree(z, src, prefix):
 def main():
     if not os.path.isfile(EXE):
         fail(f"未找到 release 产物：{EXE}\n请先运行 `npx tauri build` 完成编译。")
-    if not os.path.isdir(PY_DIST):
-        fail(f"未找到内嵌 Python 目录：{PY_DIST}")
-    if not os.path.isfile(SCRIPT):
-        fail(f"未找到脚本：{SCRIPT}")
-
     if os.path.exists(ZIP_NAME):
-        os.remove(ZIP_NAME)
-
+        fail("目标文件已存在，请先将旧版移出输出目录。")
+    prepare()
     readme = (
-        "Score Studio · 曲谱工坊 — 便携版 (Portable)\n"
-        "============================================\n"
-        "\n"
-        "无需安装，解压后双击 `score-studio.exe` 即可运行。\n"
-        "本目录已自带完整 Python 运行时（python_dist/），不依赖系统安装 Python。\n"
-        "本目录已自带 ccmz 渲染引擎（ccmz-engine/，含 Node.js），虫虫钢琴完整曲谱开箱即用。\n"
-        "\n"
-        "【推荐安装】MuseScore 4（免费开源，曲谱排版引擎）\n"
-        "  下载：https://musescore.org/zh-hans/download\n"
-        "  用途：酷狗曲谱 / 虫虫钢琴 → 输出「单行小提琴版」矢量 PDF（可缩放不失真、体积小）。\n"
-        "  装好后软件自动识别，无需任何配置；未安装时虫虫源会自动降级为完整双谱表版。\n"
-        "\n"
-        "【首次启动会自动体检】缺什么会讲清楚，能自动修的当场修好，\n"
-        "  需要手动装的直接给下载入口。也可在「设置 → 运行环境」随时重新检测。\n"
-        "\n"
-        "目录结构：\n"
-        "  score-studio.exe     主程序\n"
-        "  python_dist/         内嵌 Python 3.13 + Pillow/numpy/PyMuPDF\n"
-        "  ccmz-engine/         虫虫钢琴 ccmz 渲染引擎（含内嵌 Node.js）\n"
-        "  sheet_pipeline.py    曲谱标准化管道脚本\n"
-        "  library_ops.py       曲库浏览/封面缩略图/命名巡检脚本\n"
-        "\n"
-        "如需手动指定 Python 或脚本路径，可设置环境变量：\n"
-        "  SCORE_PYTHON     指向任意 python 解释器\n"
-        "  SCORE_PIPELINE   指向自定义 sheet_pipeline.py\n"
-        "  SCORE_MUSESCORE  指向 MuseScore 可执行文件（自动识别失败时用）\n"
+        f"曲谱工坊 {VERSION} · Windows x64 便携版\n"
+        "完整解压到新目录，再运行 score-studio.exe。请保留全部子目录。\n"
+        "内置 Python 和 Node.js，界面需要 WebView2。首次启动请选择已有曲库目录。\n"
+        "本地图片和 PDF 可离线处理。部分网页和简谱功能需要 Edge，五线谱排版建议安装 MuseScore 4。\n"
+        "请仅处理有权使用的素材，批量改名前请备份曲库。组件说明见 THIRD_PARTY.md。\n"
     )
 
     print("[1/5] 流式打包 score-studio.exe ...")
-    with zipfile.ZipFile(ZIP_NAME, "w", zipfile.ZIP_DEFLATED) as z:
+    with zipfile.ZipFile(ZIP_NAME, "x", zipfile.ZIP_DEFLATED) as z:
         z.write(EXE, "score-studio.exe")
         n_py = _add_tree(z, PY_DIST, "python_dist")
         print(f"[2/5] python_dist/ 已入包（{n_py} 文件）...")
         z.write(SCRIPT, "sheet_pipeline.py")
-        for _extra in ("jianpu_render.py", "chord_diagram.py"):
-            _src = os.path.join(ROOT, _extra)
-            if os.path.isfile(_src):
-                z.write(_src, _extra)
-            else:
-                print(f"[WARN] 未找到 {_extra}（对应谱种将不可用）")
-        if os.path.isfile(LIB_OPS):
-            z.write(LIB_OPS, "library_ops.py")
-        else:
-            print("[WARN] 未找到 library_ops.py（巡检/曲库功能将不可用）")
-        if os.path.isdir(CCMZ_ENGINE):
-            n_en = _add_tree(z, CCMZ_ENGINE, "ccmz-engine")
-            print(f"[3/5] ccmz-engine/ 已入包（{n_en} 文件）...")
-        else:
-            print("[WARN] 未找到 ccmz 渲染引擎（虫虫 ccmz 功能将不可用）")
+        for extra in ("jianpu_render.py", "chord_diagram.py", "library_ops.py"):
+            z.write(os.path.join(ROOT, extra), extra)
+        z.write(os.path.join(ROOT, "docs", "THIRD_PARTY.md"), "THIRD_PARTY.md")
+        n_en = _add_tree(z, CCMZ_ENGINE, "ccmz-engine")
+        print(f"[3/5] 网页辅助组件已入包（{n_en} 文件）...")
         z.writestr("README.txt", readme)
 
     size_mb = os.path.getsize(ZIP_NAME) / (1024 * 1024)

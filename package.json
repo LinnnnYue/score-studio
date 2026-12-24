@@ -1,11 +1,12 @@
 {
   "name": "score-studio",
   "private": true,
-  "version": "0.3.14",
+  "version": "0.3.15",
   "type": "module",
   "description": "Score Studio · 曲谱工坊（巴洛克古典主题外壳 · Tauri v2 骨架）",
   "scripts": {
     "dev": "vite",
+    "test": "node tests/ui.mjs && py -3 -X utf8 -m unittest discover -s tests -v",
     "build": "vite build",
     "preview": "vite preview",
     "tauri": "tauri",

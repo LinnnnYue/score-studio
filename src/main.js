@@ -34,13 +34,8 @@ function saveDir() {
 const COOKIE_KEY = 'scorestudio.cookie';
 const cookieInput = $('cookieInput');
 if (cookieInput) {
-  try {
-    const savedCookie = localStorage.getItem(COOKIE_KEY);
-    if (savedCookie) cookieInput.value = savedCookie;
-  } catch (_) {}
-  cookieInput.addEventListener('change', () => {
-    try { localStorage.setItem(COOKIE_KEY, cookieInput.value.trim()); } catch (_) {}
-  });
+  // Remove the old persistent setting. The password field lives only for this session.
+  try { localStorage.removeItem(COOKIE_KEY); } catch (_) {}
   // 显示/隐藏切换（默认非明文，点击小眼睛可临时查看）
   const ct = $('cookieToggle');
   if (ct) {
@@ -245,8 +240,8 @@ $('addBtn').onclick = () => {
   if (!raw) return;
   // 支持多图片直链：空格/换行/逗号分隔的若干图片 URL → 合并为一组处理（词曲网被云锁拦时的通道）
   const parts = raw.split(/[\s,，]+/).filter(Boolean);
-  const imgUrls = parts.filter((p) => /^https?:\/\/\S+\.(png|jpe?g|jpg|webp)$/i.test(p));
-  if (imgUrls.length > 1) {
+  const imgUrls = parts.filter((p) => /^https?:\/\/\S+\.(png|jpe?g|webp)(?:\?\S*)?$/i.test(p));
+  if (imgUrls.length > 1 && imgUrls.length === parts.length) {
     addPages(imgUrls.map((u) => ({ name: u.split('/').pop(), path: u })), '', '链接');
     $('linkInput').value = '';
     statText.textContent = `已收入 ${imgUrls.length} 条图片直链，已并入当前曲谱`;
@@ -255,12 +250,13 @@ $('addBtn').onclick = () => {
   // 整段分享文本（如「分享曲谱-萧敬腾、HOYO-MiX·天生鬼才 https://h5.kugou.com/...」）→ 自动只取链接
   const links = (raw.match(URL_IN_TEXT) || []).map((u) => u.replace(/[.,;]+$/, ''));
   if (links.length) {
-    const multi = links.length > 1;
+    if (links.length > 1) {
+      statText.textContent = '请逐份添加网页链接，或仅粘贴多张图片直链';
+      return;
+    }
     addPages([{ name: shareLabel(raw, links[0]), path: links.join(' ') }], '', '链接');
     $('linkInput').value = '';
-    statText.textContent = multi
-      ? `已识别 ${links.length} 条链接，已并入当前曲谱`
-      : `已识别链接，已并入当前曲谱：${shareLabel(raw, links[0])}`;
+    statText.textContent = `已识别链接，已并入当前曲谱：${shareLabel(raw, links[0])}`;
     return;
   }
   addPages([{ name: '来自链接的曲谱', path: parts.join(' ') }], '', '链接');
@@ -647,17 +643,25 @@ if (IS_TAURI) {
 // 旧的 ttl 双击编辑已弃用（结构改为多页子项后不再需要）
 
 // ============ 目录选择 ============
-const DIR_PICKS = ['G:\\Lin_File\\Documents\\曲谱', 'G:\\Lin_File\\Documents\\曲谱\\归档_已发送给老公', 'D:\\Music\\小提琴谱', 'G:\\Lin_File\\Documents\\曲谱\\归档'];
+async function chooseDirectory(current) {
+  if (!IS_TAURI) return window.prompt('输入曲谱目录的绝对路径', current)?.trim();
+  const { open } = await import('@tauri-apps/plugin-dialog');
+  const { invoke } = await import('@tauri-apps/api/core');
+  const usable = current && await invoke('directory_available', { dir: current });
+  return open({ directory: true, ...(usable ? { defaultPath: current } : {}) });
+}
 $('dirBtn').onclick = async () => {
-  if (IS_TAURI) {
-    const { open } = await import('@tauri-apps/plugin-dialog');
-    const r = await open({ directory: true, defaultPath: dirBox.textContent });
-    if (r) dirBox.textContent = r;
-  } else {
-    const next = DIR_PICKS[(DIR_PICKS.indexOf(dirBox.textContent) + 1) % DIR_PICKS.length];
-    dirBox.textContent = next;
-  }
+  const chosen = await chooseDirectory(dirBox.textContent);
+  if (!chosen) return;
+  dirBox.textContent = chosen;
   saveDir();
+  if (inspDir !== dirBox.textContent) invalidateInspection();
+  libraryRequest++;
+  libItems = [];
+  thumbQueue.clear();
+  THUMB_CACHE.clear();
+  undoBatch = [];
+  $('undoBtn').hidden = true;
   statText.textContent = '输出目录：' + dirBox.textContent;
   // 正在曲库/巡检视图时，切换目录后立即按新目录刷新
   if (!$('view-library').classList.contains('hidden')) loadLibrary();
@@ -679,11 +683,10 @@ $('dirBtn').onclick = async () => {
   const setupConfirm = $('setupConfirm');
 
   const pickSetupDir = async () => {
-    if (IS_TAURI) {
-      const { open } = await import('@tauri-apps/plugin-dialog');
-      const r = await open({ directory: true, defaultPath: setupDirBox.textContent });
-      if (r) setupDirBox.textContent = r;
-    }
+    const chosen = await chooseDirectory(setupDirBox.textContent);
+    if (!chosen) return;
+    setupDirBox.textContent = chosen;
+    setupConfirm.disabled = false;
   };
   setupDirBtn.onclick = pickSetupDir;
   setupDirBox.onclick = pickSetupDir;
@@ -755,10 +758,10 @@ function showCaptchaDialogAsk(capPath) {
 // 词曲网云锁验证码弹窗 B（同会话 @ask 模式）：
 //   Python 挂起等答案文件 → 打印 __KTVC8_CAPTCHA_SHOW__ 标记 → Tauri emit 'ktvc8-captcha'
 //   → 本弹窗显示验证码图 → 用户输入 → 写答案文件 → Python 同会话提交 → 子进程结束。
+let captchaRequest = 0;
 let captchaOverlay = null;
 let captchaImg = null;
 let captchaInput = null;
-let captchaHidden = false;
 
 async function writeCaptchaAnswer(val) {
   try {
@@ -776,7 +779,8 @@ function showCaptchaDialog(capPath) {
     captchaInput = document.getElementById('captchaInput');
   }
   if (!captchaOverlay || !captchaImg) return;
-  captchaHidden = false;
+  const request = ++captchaRequest;
+  captchaImg.removeAttribute('src');
   const hintEl = document.getElementById('captchaHint');
   if (hintEl) hintEl.textContent = '';
   // Tauri：后端读图转 base64；浏览器直接 file 路径
@@ -785,9 +789,10 @@ function showCaptchaDialog(capPath) {
     import('@tauri-apps/api/core').then(async ({ invoke }) => {
       try {
         const uri = await invoke('read_captcha_image', { path: capPath });
+        if (request !== captchaRequest) return;
         captchaImg.src = (typeof uri === 'string' && uri.startsWith('data:')) ? uri : rawUrl;
-      } catch (_) { captchaImg.src = rawUrl; }
-    }).catch(() => { captchaImg.src = rawUrl; });
+      } catch (_) { if (request === captchaRequest) captchaImg.src = rawUrl; }
+    }).catch(() => { if (request === captchaRequest) captchaImg.src = rawUrl; });
   } else {
     captchaImg.src = rawUrl;
   }
@@ -800,9 +805,9 @@ function showCaptchaDialog(capPath) {
   const submitAnswer = async (val) => {
     if (!val) { captchaInput.focus(); return; }
     const ok = await writeCaptchaAnswer(val);
+    if (request !== captchaRequest) return;
     if (ok) {
       captchaOverlay.classList.add('hidden');
-      captchaHidden = true;
     } else {
       captchaInput.value = '';
       captchaOverlay.classList.remove('hidden');
@@ -816,7 +821,6 @@ function showCaptchaDialog(capPath) {
   document.getElementById('captchaCancel').onclick = () => {
     writeCaptchaAnswer('__CANCEL__');
     captchaOverlay.classList.add('hidden');
-    captchaHidden = true;
   };
   captchaInput.onkeydown = (e) => {
     if (e.key === 'Enter') submitAnswer(captchaInput.value.trim());
@@ -828,7 +832,7 @@ if (IS_TAURI) {
   import('@tauri-apps/api/event').then(({ listen }) => {
     listen('ktvc8-captcha', (ev) => {
       const path = (ev && ev.payload) || '';
-      if (!path || captchaHidden) return;
+      if (!path) return;
       showCaptchaDialog(path);
     }).catch(() => {});
   }).catch(() => {});
@@ -837,7 +841,8 @@ if (IS_TAURI) {
 async function callProcess(payload) {
   if (IS_TAURI) {
     const { invoke } = await import('@tauri-apps/api/core');
-    return await invoke('process_scores', payload);
+    try { return await invoke('process_scores', payload); }
+    finally { captchaRequest++; captchaOverlay?.classList.add('hidden'); }
   }
   const r = await fetch('/api/process', {
     method: 'POST',
@@ -922,7 +927,9 @@ async function callRenameItems(dir, pairs) {
     });
     res = await r.json();
   }
-  return safeParse(res) || { results: [] };
+  const parsed = safeParse(res);
+  if (!Array.isArray(parsed?.results)) throw new Error(parsed?.error || '未收到改名结果，请重新扫描');
+  return parsed;
 }
 
 async function callAlbumTag(title, artist) {
@@ -984,27 +991,39 @@ $('openOutBtn').onclick = openOutputDir;
 
 // ============ 开始处理 ============
 $('runBtn').onclick = async () => {
-  const items = [...queueEl.children];
+  const items = [...queueEl.children].filter(el => !el.classList.contains('q-new-stub'));
   if (!items.length) { statText.textContent = '队列为空，请先收入链接或文件'; return; }
+  if ($('runBtn').disabled) return;
+  const outputDir = dirBox.textContent;
+  const sheetKind = getSheetKind();
+  const controls = [$('runBtn'), $('clearBtn'), $('dirBtn'), $('addBtn'), $('newItemBtn'), $('addFilesBtn')];
+  controls.forEach(button => button.disabled = true);
+  queueEl.inert = true;
+  try {
   logBox.classList.remove('hidden');
   logBox.textContent = '';
-  let done = 0;
+  let done = 0, succeeded = 0;
   for (const el of items) {
-    const input = el.dataset.input || dirBox.textContent;
+    const input = el.dataset.input;
     const nameInput = el.querySelector('.q-name');
     const customName = nameInput ? nameInput.value.trim() : '';
     const st = el.querySelector('.st');
     const bar = el.querySelector('.bar i');
-    st.textContent = '处理中'; st.style.color = 'var(--gold-2)';
+    st.classList.remove('done', 'err');
+    st.textContent = '处理中';
+    bar.style.width = '0%';
+    const cookie = IS_TAURI && /https:\/\/(?:www\.)?ktvc8\.com(?::443)?\//i.test(input)
+      ? (cookieInput?.value.trim() || '') : '';
     try {
+      if (!input) throw new Error('请先为这份曲谱添加文件或链接');
       let res = await callProcess({
         input,
-        outputDir: dirBox.textContent,
+        outputDir,
         theme: '',
         name: customName,
-        cookie: cookieInput ? cookieInput.value.trim() : '',
+        cookie,
         captcha: '',
-        sheetKind: getSheetKind(),
+        sheetKind,
       });
       if (res && res.ok) {
         st.textContent = '已完成'; st.classList.add('done'); st.classList.remove('err');
@@ -1014,8 +1033,8 @@ $('runBtn').onclick = async () => {
         // 词曲网验证码两阶段兜底（仅非 @ask 环境）：
         //   弹窗 → 用户输入 → 携答案重跑（最多 3 次）
         const errText = ((res && res.error) || (res && res.log) || '').trim();
-        const capMatch = errText.match(/KTVC8_CAPTCHA=([^\s\n]+)/);
-        if (capMatch) {
+        let capMatch = errText.match(/KTVC8_CAPTCHA=([^\r\n]+)/);
+        if (capMatch && IS_TAURI) {
           let answered = false;
           for (let i = 0; i < 3; i++) {
             const ans = await showCaptchaDialogAsk(capMatch[1]);
@@ -1024,12 +1043,12 @@ $('runBtn').onclick = async () => {
             await yieldToUI();
             res = await callProcess({
               input,
-              outputDir: dirBox.textContent,
+              outputDir,
               theme: '',
               name: customName,
-              cookie: cookieInput ? cookieInput.value.trim() : '',
+              cookie,
               captcha: ans,
-              sheetKind: getSheetKind(),
+              sheetKind,
             });
             if (res && res.ok) {
               st.textContent = '已完成'; st.classList.add('done'); st.classList.remove('err');
@@ -1039,8 +1058,9 @@ $('runBtn').onclick = async () => {
               break;
             }
             const e2 = ((res && res.error) || (res && res.log) || '').trim();
-            const m2 = e2.match(/KTVC8_CAPTCHA=([^\s\n]+)/);
-            if (m2) continue; // 验证码输入错误，换新图重弹
+            const m2 = e2.match(/KTVC8_CAPTCHA=([^\r\n]+)/);
+            if (m2) { capMatch = m2; continue; } // 验证码输入错误，换新图重弹
+            st.textContent = '失败'; st.classList.add('err');
             logBox.textContent += `✗ ${e2}\n`;
             answered = true;
             break;
@@ -1051,23 +1071,33 @@ $('runBtn').onclick = async () => {
           }
         } else {
           st.textContent = '失败'; st.classList.add('err'); st.classList.remove('done');
-          const errMsg = errText || '未知错误（无后端诊断）';
+          const errMsg = capMatch ? '浏览器模式不支持人工验证，请使用桌面版。' : errText || '未知错误（无后端诊断）';
           logBox.textContent += `✗ ${errMsg}\n`;
           if (res && res.error && res.error.includes('无法自动命名')) {
             statText.textContent = '页面无标题，请在该项命名输入框补名后重试';
           }
         }
       }
+      if (res?.ok && res.log?.includes('[warning] missing_chord_diagram')) {
+        st.textContent = '已完成 · 缺指法表';
+        logBox.textContent += '⚠ 本份仅含谱面，请核对指法。\n';
+      }
     } catch (e) {
       st.textContent = '失败'; st.classList.add('err');
       logBox.textContent += `✗ 调用异常：${e}\n`;
     }
     done++;
-    statText.textContent = `已完成 ${done}/${items.length}`;
+    if (st.classList.contains('done')) succeeded++;
+    statText.textContent = `已处理 ${done}/${items.length} · 成功 ${succeeded} · 失败 ${done - succeeded}`;
+  }
+  } finally {
+    controls.forEach(button => button.disabled = false);
+    queueEl.inert = false;
   }
 };
 
 // ============ 曲库 ============
+let libraryRequest = 0;
 let libItems = [];
 function fmtBytes(b) {
   if (b < 1024) return b + ' B';
@@ -1140,6 +1170,7 @@ function queueThumb(wrap) {
 }
 
 async function flushThumbs() {
+  const id = libraryRequest, dir = dirBox.textContent;
   thumbTimer = null;
   const wraps = [...thumbQueue];
   thumbQueue.clear();
@@ -1150,10 +1181,11 @@ async function flushThumbs() {
     const slice = rels.slice(i, i + THUMB_BATCH);
     let map = {};
     try {
-      map = await callThumbsBatch(dirBox.textContent, slice);
+      map = await callThumbsBatch(dir, slice);
     } catch (_) {
       map = {};
     }
+    if (id !== libraryRequest || dir !== dirBox.textContent) return;
     wraps.forEach((w) => {
       const rel = w.dataset.name;
       if (!slice.includes(rel) || !map[rel]) return;
@@ -1182,12 +1214,17 @@ function renderLibrary(items) {
     const themeChip = it.album ? `<span class="theme-chip">${esc(it.album)}</span>` : '';
     const meta = `<div class="meta-row"><span>${it.pages || '?'} 页</span><span>${fmtBytes(it.size)}</span></div>`;
     c.innerHTML = `
-      <div class="cover-wrap" data-name="${rel}">${cover}<div class="cover-overlay"><span class="open-hint">打开 PDF</span></div></div>
+      <div class="cover-wrap" data-name="${esc(rel)}">${cover}<div class="cover-overlay"><span class="open-hint">打开 PDF</span></div></div>
       <div class="cap">
         <div class="n">${esc(it.title || it.name.replace(/\.pdf$/i, ''))}</div>
-        <div class="a">${esc(it.artist) || '古典'} ${themeChip}</div>
+        <div class="a">${esc(it.artist) || '作者待确认'} ${themeChip}</div>
         ${meta}
       </div>`;
+    c.tabIndex = 0;
+    c.setAttribute('role', 'button');
+    c.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); c.click(); }
+    });
     c.addEventListener('click', () => openPdf(rel));
     lib.appendChild(c);
     obs.observe(c.querySelector('.cover-wrap'));
@@ -1204,24 +1241,29 @@ function filterLibrary() {
 }
 
 async function loadLibrary() {
+  const id = ++libraryRequest;
+  libItems = [];
+  thumbQueue.clear();
   const lib = $('libGrid');
   lib.innerHTML = '<div class="hero-p">读取中…</div>';
   const dir = dirBox.textContent;
   try {
     const raw = await callLibraryMeta(dir);
+    if (id !== libraryRequest || dir !== dirBox.textContent) return;
     libItems = raw.items;
     if (!libItems.length) {
       // 诊断显形：显示后端 stderr 三态诊断（isdir / pdf_recursive）而非静默占位
       const diag = raw.stderr
         ? `<br><span class="muted">后端诊断：<br>${String(raw.stderr).replace(/</g, '&lt;')}</span>`
         : '';
-      lib.innerHTML = `<div class="hero-p">「${dir}」暂无 PDF。<br><span class="muted">已启用递归扫描（子目录内 PDF 也会列出）。若确认此处确有 PDF 却仍为空，请把本诊断截图回传：<br>返回条数：${libItems.length}${diag}</span></div>`;
+      lib.innerHTML = `<div class="hero-p">「${esc(dir)}」暂无 PDF。<br><span class="muted">已启用递归扫描（子目录内 PDF 也会列出）。若确认此处确有 PDF 却仍为空，请把本诊断截图回传：<br>返回条数：${libItems.length}${diag}</span></div>`;
       statText.textContent = '曲库为空：' + dir;
       return;
     }
     filterLibrary();
   } catch (e) {
-    lib.innerHTML = `<div class="hero-p">曲库读取失败（后端异常已显形）：<br>${e && e.message ? e.message : e}<br><span class="muted">目录：${dir}<br>若反复失败请截图本诊断回传。</span></div>`;
+    if (id !== libraryRequest || dir !== dirBox.textContent) return;
+    lib.innerHTML = `<div class="hero-p">曲库读取失败（后端异常已显形）：<br>${esc(e && e.message ? e.message : e)}<br><span class="muted">目录：${esc(dir)}<br>若反复失败请截图本诊断回传。</span></div>`;
     statText.textContent = '曲库读取失败：' + (e && e.message ? e.message : e);
   }
 }
@@ -1230,6 +1272,17 @@ $('libSearch').addEventListener('input', filterLibrary);
 
 // ============ 巡检 ============
 let inspRows = [];
+let inspDir = '';
+let scanId = 0;
+function invalidateInspection() {
+  scanId++;
+  inspDir = '';
+  inspRows = [];
+  inspSelected.clear();
+  inspUpdated.clear();
+  renderInspect();
+  updateApplyButton();
+}
 let inspSelected = new Set();
 let inspUpdated = new Set(); // 本次「联网补全专辑」实际新增的行索引 → 表格高亮反馈
 
@@ -1282,7 +1335,8 @@ function renamePair(r) {
   if (!rel || r.suggested === rel) return null;
   const i = rel.lastIndexOf('/');
   const newRel = i >= 0 ? rel.slice(0, i + 1) + r.suggested : r.suggested;
-  return { old: rel, new: newRel };
+  return { old: rel, new: newRel, root: r.root, key: r.key,
+    fields: { title: r.sug_title || '', artist: r.sug_artist || '', album: r.sug_album || '' } };
 }
 
 function updateApplyButton() {
@@ -1292,7 +1346,7 @@ function updateApplyButton() {
     if (p) pairs.push(p);
   });
   $('applyCount').textContent = pairs.length;
-  $('applyBtn').disabled = pairs.length === 0;
+  $('applyBtn').disabled = pairs.length === 0 || $('undoBtn').disabled;
 }
 
 function renderInspect() {
@@ -1347,6 +1401,9 @@ $('inspWrap').addEventListener('dblclick', (ev) => {
 });
 
 async function loadInspect() {
+  invalidateInspection();
+  const id = scanId;
+  const dir = inspDir = dirBox.textContent;
   const wrap = $('inspWrap');
   wrap.innerHTML = '<div class="hero-p">扫描中…</div>';
   inspSelected.clear();
@@ -1355,7 +1412,8 @@ async function loadInspect() {
   // 关键：让渲染循环先画「扫描中…」，避免长 await 期间假死
   await yieldToUI();
   try {
-    const raw = await callInspectLibrary(dirBox.textContent);
+    const raw = await callInspectLibrary(dir);
+    if (id !== scanId || dir !== dirBox.textContent) return;
     inspRows = raw.items;
     if (!inspRows.length && raw.stderr) {
       wrap.innerHTML = `<div class="hero-p">该目录无可巡检条目。<br><span class="muted">后端诊断：<br>${String(raw.stderr).replace(/</g, '&lt;')}</span></div>`;
@@ -1365,7 +1423,8 @@ async function loadInspect() {
     renderInspect();
     statText.textContent = `巡检完成：${inspRows.length} 份，待改名 ${inspRows.filter((r) => r.needs_rename).length} 份`;
   } catch (e) {
-    wrap.innerHTML = `<div class="hero-p">巡检失败：${e && e.message ? e.message : e}</div>`;
+    if (id !== scanId) return;
+    wrap.innerHTML = `<div class="hero-p">巡检失败：${esc(e && e.message ? e.message : e)}</div>`;
     statText.textContent = '巡检失败';
   }
 }
@@ -1384,13 +1443,15 @@ $('selNoneBtn').addEventListener('click', () => {
 });
 
 $('albumAllBtn').addEventListener('click', async () => {
+  const id = scanId;
   // 保留原始行号，便于「本次新增」高亮
-  const targets = inspRows.map((r, i) => ({ r, i })).filter((x) => x.r.sug_title);
+  const targets = inspRows.map((r, i) => ({ r, i })).filter((x) => x.r.sug_title && !x.r.sug_album);
   if (!targets.length) {
-    statText.textContent = '没有可识别的条目（请先巡检并保留曲名）';
+    statText.textContent = '没有待补全的空白专辑';
     return;
   }
   inspUpdated.clear();
+  if (!confirm('将使用曲名和歌手向 iTunes 或维基百科查询空白专辑。继续吗？')) return;
   statText.textContent = `正在联网补全专辑（共 ${targets.length} 项，实时更新进度）…`;
   const total = targets.length;
   const BATCH = 30; // 收紧批大小，每批网络往返更短，UI 喘息更频繁（根治「多次未响应卡顿」）
@@ -1399,7 +1460,8 @@ $('albumAllBtn').addEventListener('click', async () => {
   for (let off = 0; off < total; off += BATCH) {
     const chunk = targets.slice(off, off + BATCH);
     const items = chunk.map((c) => ({ title: c.r.sug_title, artist: c.r.sug_artist || '' }));
-    await yieldToUI(); // 让渲染循环刷新进度文字，避免长 await 期间界面假死
+    await yieldToUI();
+    if (id !== scanId) return;
     const pct = Math.round((Math.min(off + BATCH, total) / total) * 100);
     statText.textContent = `正在联网补全专辑 ${Math.min(off + BATCH, total)}/${total}（${pct}%）…`;
     let r = null;
@@ -1411,6 +1473,7 @@ $('albumAllBtn').addEventListener('click', async () => {
       return;
     }
     await yieldToUI();
+    if (id !== scanId) return;
     const tags = r ? r.tags : [];
     const backendStderr = r ? r.stderr || '' : '';
     if (!tags || !Array.isArray(tags)) {
@@ -1425,7 +1488,7 @@ $('albumAllBtn').addEventListener('click', async () => {
     }
     chunk.forEach((c, i) => {
       const tag = tags[i];
-      if (tag && tag.album) {
+      if (tag && tag.album && !c.r.sug_album) {
         const prev = c.r.sug_album;
         c.r.sug_album = tag.album;
         if (tag.category && !c.r.sug_category) c.r.sug_category = tag.category;
@@ -1441,30 +1504,60 @@ $('albumAllBtn').addEventListener('click', async () => {
   statText.textContent = `专辑补全完成：${changed}/${total} 份更新专辑${extra}`;
 });
 
+let undoBatch = [];
+$('undoBtn').onclick = async () => {
+  if (!undoBatch.length || !confirm(`恢复上次改名的 ${undoBatch.length} 份文件名和原有曲名、歌手、专辑？已变化或重名的文件将跳过。`)) return;
+  const id = scanId;
+  const pending = undoBatch;
+  $('undoBtn').disabled = $('applyBtn').disabled = true;
+  try {
+    const { results } = await callRenameItems(dirBox.textContent, pending);
+    if (id !== scanId) return;
+    undoBatch = pending.filter((_, i) => !results[i]?.ok);
+    $('undoBtn').hidden = !undoBatch.length;
+    const issues = results.filter(x => !x.ok || x.warning);
+    if (issues.length) alert(issues.map(x => x.old + ' · ' + (x.error || x.warning)).join('\n'));
+    THUMB_CACHE.clear();
+    await loadInspect();
+    statText.textContent = `已恢复 ${pending.length - undoBatch.length} 份，跳过 ${undoBatch.length} 份`;
+  } catch (e) {
+    if (id === scanId) statText.textContent = '恢复失败：' + e;
+  } finally {
+    $('undoBtn').disabled = false;
+    updateApplyButton();
+  }
+};
 $('applyBtn').addEventListener('click', async () => {
   const pairs = [];
   inspSelected.forEach((idx) => {
     const p = renamePair(inspRows[idx]);
     if (p) pairs.push(p);
   });
-  if (!pairs.length) return;
-  if (!confirm(`确认对 ${pairs.length} 个文件执行重命名？此操作不可撤销。\n\n${pairs.map((p) => p.old + ' → ' + p.new).join('\n')}`)) return;
+  if (!pairs.length || !inspDir || inspDir !== dirBox.textContent) return;
+  const id = scanId;
+  if (!confirm(`目录：${inspDir}\n确认重命名 ${pairs.length} 份 PDF？本次会话仅能撤销最近一批，切换目录后失效。\n\n${pairs.map(p => p.old + ' → ' + p.new).join('\n')}`)) return;
 
-  $('applyBtn').disabled = true;
+  $('undoBtn').disabled = $('applyBtn').disabled = true;
   statText.textContent = '正在重命名…';
   try {
-    const res = await callRenameItems(dirBox.textContent, pairs);
+    const res = await callRenameItems(inspDir, pairs);
+    if (id !== scanId) return;
     const okCount = res.results.filter((x) => x.ok).length;
     const failCount = res.results.length - okCount;
-    statText.textContent = `重命名完成：成功 ${okCount}，失败 ${failCount}`;
-    if (failCount) {
-      console.error(res.results.filter((x) => !x.ok));
+    if (okCount) {
+      undoBatch = res.results.filter(x => x.ok && x.undo).map(x => x.undo).reverse();
+      $('undoBtn').hidden = !undoBatch.length;
+      THUMB_CACHE.clear();
     }
-    // 刷新
+    const issues = res.results.filter(x => !x.ok || x.warning);
+    if (issues.length) alert(issues.map(x => x.old + ' · ' + (x.error || x.warning)).join('\n'));
     await loadInspect();
-    if ($('view-library').classList.contains('hidden') === false) await loadLibrary();
+    statText.textContent = `重命名完成：成功 ${okCount}，失败 ${failCount}`;
   } catch (e) {
-    statText.textContent = '重命名失败：' + e;
+    if (id === scanId) statText.textContent = '重命名失败：' + e;
+  } finally {
+    $('undoBtn').disabled = false;
+    updateApplyButton();
   }
 });
 
@@ -1554,11 +1647,20 @@ async function envCheck(showGuide) {
     list.innerHTML = items.length ? items.map(envRowHtml).join('')
       : `<div class="env-empty">检测未返回数据${envData.error ? '：' + esc(envData.error) : ''}</div>`;
   }
-  if (showGuide) renderEnvGuide();
+  if (showGuide && (!items.length || !envData.ok)) renderEnvGuide();
+  if (showGuide && items.length) localStorage.setItem('ss_env_checked', '1');
   return envData;
 }
 
 function renderEnvGuide() {
+  if (!envData?.items?.length) {
+    $('envGuideSub').textContent = '环境检测未完成';
+    $('envGuideList').textContent = envData?.error || '无法启动检测程序，请检查安装是否完整。';
+    $('envGuideHint').textContent = '可在设置中重新检测。';
+    $('envFixAll').style.display = 'none';
+    $('envOverlay').classList.remove('hidden');
+    return;
+  }
   const need = (envData.items || []).filter((i) => i.status !== 'ok');
   $('envGuideSub').textContent = need.length
     ? `发现 ${need.length} 项需要处理。能自动修的当场修好；需要手动安装的，给你下载入口。`
@@ -1621,6 +1723,7 @@ document.addEventListener('click', async (ev) => {
 
 // 首次启动静默自检：有问题才弹引导（结果记在本地，之后不再打扰）
 if (IS_TAURI && !localStorage.getItem('ss_env_checked')) {
-  localStorage.setItem('ss_env_checked', '1');
-  setTimeout(() => { envCheck(true).catch(() => {}); }, 1500);
+  const check = () => setTimeout(() => { envCheck(true).catch(() => {}); }, 1500);
+  if ($('setupOverlay').classList.contains('hidden')) check();
+  else $('setupConfirm').addEventListener('click', check, { once: true });
 }

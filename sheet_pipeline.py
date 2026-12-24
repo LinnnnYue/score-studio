@@ -5,10 +5,10 @@ Score Studio · 曲谱处理后端管道
 =================================
 将散落的曲谱皈依为统一形制：
     提取（多源链接 / 本地） → 透明底→白底 → LANCZOS 缩放至 2009px 宽
-    → 300 DPI PDF（无损封装，质量等价于 95 级 JPEG） → 输出至自定义目录。
+    → 300 DPI PDF（JPEG 质量 95） → 输出至自定义目录。
 
 复用自「曲谱处理 v4.0」skill 的成熟算法，去除微信发送步骤，改为可调用模块 / CLI。
-依赖：Pillow（唯一必需第三方库）。已有 PDF 重处理可选 pymupdf。
+依赖：Pillow、PyMuPDF，部分图像处理还需 numpy。
 
 用法：
     python sheet_pipeline.py --input <链接或本地路径> --output-dir <目录> [--theme "游戏主题曲"] [--name "自定义名"]
@@ -28,6 +28,8 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
+from pathlib import Path
 import urllib.request
 from xml.sax.saxutils import escape
 
@@ -48,7 +50,7 @@ for _s in (sys.stdin, sys.stdout, sys.stderr):
 # ===================== 配置 =====================
 TARGET_WIDTH = 2009          # 标准宽度
 PDF_DPI = 300                # 输出分辨率
-PDF_QUALITY = 95            # 质量参照（PDF 为无损封装，等效此级）
+PDF_QUALITY = 95            # PDF 内嵌 JPEG 质量
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36")
 ILLEGAL = r'[\\/:*?"<>|]'    # Windows 非法文件名字符
@@ -92,6 +94,15 @@ def _decode_html(data: bytes, ctype: str = "") -> str:
     return raw
 
 
+def _cookie_origin(url):
+    try:
+        u = urllib.parse.urlsplit(url)
+        return (u.scheme == "https" and u.hostname in {"ktvc8.com", "www.ktvc8.com"}
+                and u.port in (None, 443) and u.username is None)
+    except ValueError:
+        return False
+
+
 def fetch_html(url: str, cookie: str = "") -> str:
     """抓取网页 HTML。cookie 传 Cookie 头（词曲网 ktvc8 云锁需带验证会话）。
 
@@ -101,9 +112,6 @@ def fetch_html(url: str, cookie: str = "") -> str:
       3) urllib 全失败后调系统 curl.exe 兜底（schannel TLS 栈更抗风控）。
     编码：优先 headers charset → meta → GBK 兜底（中文站点多为 GBK）。"""
     headers = {"User-Agent": UA, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
-    cookie = normalize_cookie(cookie)
-    if cookie:
-        headers["Cookie"] = cookie
 
     last_err = None
     # 1+2) 直连 → 系统代理，各重试 2 次
@@ -113,6 +121,8 @@ def fetch_html(url: str, cookie: str = "") -> str:
                 opener = urllib.request.build_opener(
                     urllib.request.ProxyHandler({})) if direct else urllib.request.build_opener()
                 req = urllib.request.Request(url, headers=headers)
+                if cookie and _cookie_origin(url):
+                    req.add_unredirected_header("Cookie", normalize_cookie(cookie))
                 with opener.open(req, timeout=30) as r:
                     raw = r.read()
                     # 处理 gzip 压缩（urllib 不自动解压 Content-Encoding: gzip）
@@ -130,8 +140,6 @@ def fetch_html(url: str, cookie: str = "") -> str:
         if os.path.isfile(curl):
             args = [curl, "-s", "-L", "--connect-timeout", "15", "-m", "45",
                     "-A", UA, "--compressed", url]
-            if cookie:
-                args += ["-H", "Cookie: " + cookie]
             proc = subprocess.run(args, capture_output=True, timeout=60)
             if proc.returncode == 0 and proc.stdout:
                 return _decode_html(proc.stdout)
@@ -569,7 +577,7 @@ def _ktvc8_fetch_js(url: str, cookie: str = "") -> tuple:
         script = os.path.join(eng_dir, "ktvc8_fetch.mjs")
         if not os.path.isfile(_clean_win_path(script)):
             return [], ""
-        cmd = [_clean_win_path(node), _clean_win_path(script), url, cookie or ""]
+        cmd = [_clean_win_path(node), _clean_win_path(script), url]
         proc = subprocess.run(cmd, capture_output=True, timeout=150, cwd=eng_dir)
         raw = (proc.stdout or b"").decode("utf-8", "ignore")
         if not raw:
@@ -601,8 +609,6 @@ def _ktvc8_probe_next(imgs: list, cookie: str = "", max_probe: int = 8) -> list:
         cand = f"{prefix}{int(num_str) + step}{ext}"
         try:
             req = _ur.Request(cand, headers={"User-Agent": UA})
-            if cookie:
-                req.add_header("Cookie", cookie)
             with _ur.urlopen(req, timeout=12) as r:
                 if r.status == 200 and int(r.headers.get("Content-Length", 1000)) > 20_000:
                     out.append(cand)
@@ -1103,7 +1109,7 @@ def _ccmz_pdf_node_engine(ccmz_path: str, out: str) -> bool:
     """降级通道：Node + puppeteer 引擎出「完整双谱表」版（MuseScore 缺失时兜底）。"""
     engine = _find_ccmz_engine()
     node = _find_node() if engine else ""
-    if not engine or not node:
+    if not engine or not node or not (Path(engine).parent / "dist/index.html").is_file():
         return False
     node, engine = _clean_win_path(node), _clean_win_path(engine)
     ccmz_path, out = _clean_win_path(ccmz_path), _clean_win_path(out)
@@ -1145,11 +1151,11 @@ def process_ccmz(input_str: str, output_dir: str, custom: str = "") -> str:
             print("[ccmz] ⚠ 未找到 MuseScore，降级为 Node 引擎（完整双谱表版，非单行规范）")
             out_full = os.path.join(output_dir, safe_name(page_title) + ".pdf")
             if _ccmz_pdf_node_engine(ccmz_path, out_full):
-                print(f"✅ PDF 已生成：{out_full}（虫虫完整版 · 降级通道）")
+                print(f"排版草稿：{out_full}（虫虫完整版 · 降级通道）")
                 return out_full
             raise ValueError(
                 "虫虫谱排版失败：未找到 MuseScore（推荐，出单行小提琴版），"
-                "Node 渲染引擎兜底也失败。\n"
+                "备用渲染器不可用，本版未附第三方网页排版资源。\n"
                 "请安装 MuseScore 4：https://musescore.org/zh-hans/download\n"
                 "装好后本软件会自动识别，无需配置；也可用环境变量 SCORE_MUSESCORE 指定路径。")
         print(f"[ccmz] 排版引擎：{ms}")
@@ -1181,7 +1187,7 @@ def process_ccmz(input_str: str, output_dir: str, custom: str = "") -> str:
             print("[ccmz] 说明：虫虫 ccmz 数据不含歌词（纯钢琴谱源），本谱无词可留")
         if cn == 0:
             raise ValueError("自检未通过：PDF 中未检出任何中文（中文字体渲染失败）")
-        print(f"✅ PDF 已生成：{out}（{os.path.getsize(out)} 字节 · 虫虫单行小提琴版）")
+        print(f"排版草稿：{out}（{os.path.getsize(out)} 字节 · 虫虫单行小提琴版）")
         return out
     finally:
         try:
@@ -1788,6 +1794,7 @@ def _pulu_chord_path(input_str: str, output_dir: str, custom: str = '', kind: st
         if cn == 0 and st['lyrics'] > 0:
             raise ValueError("自检未通过：PDF 中未检出中文（中文字体渲染失败）")
 
+        attached = False
         # ③ 附件页：官方和弦指法表（吉他 6 弦 / 尤克里里 4 弦）—— 两档由此刻真正区分
         if diagrams.get('chords'):
             try:
@@ -1799,6 +1806,7 @@ def _pulu_chord_path(input_str: str, output_dir: str, custom: str = '', kind: st
                     if _cd.merge_pdf_front(out, diag_pdf, merged):
                         import shutil as _sh
                         _sh.copyfile(merged, out)
+                        attached = True
                         print(f"[pulu] ✅ 已附加「全曲和弦指法（{meta.get('instrument') or ''}"
                               f"{'4' if kind == 'ukulele' else '6'} 弦）」"
                               f"共 {len(diagrams['chords'])} 个和弦")
@@ -1809,7 +1817,9 @@ def _pulu_chord_path(input_str: str, output_dir: str, custom: str = '', kind: st
             except Exception as e:
                 print(f"[pulu] ⚠ 指法表附加失败（不影响谱面）：{str(e)[:100]}")
 
-        print(f"✅ PDF 已生成：{out}（{os.path.getsize(out)} 字节 · {cfg['label']}）")
+        if not attached:
+            print("[warning] missing_chord_diagram · 未附指法表，仅含谱面")
+        print(f"排版草稿：{out}（{os.path.getsize(out)} 字节 · {cfg['label']}）")
         return out
     finally:
         try:
@@ -1900,6 +1910,8 @@ def mxl2pdf(ms: str, xml_path: str, pdf_path: str, timeout: int = 150) -> bool:
     #   表现为「进程正常退出但产物不见」（实测踩坑）。
     xml_abs = os.path.abspath(xml_path)
     pdf_abs = os.path.abspath(pdf_path)
+    if os.path.lexists(pdf_abs):
+        return False  # Never delete an existing file on the first attempt.
     cands = [{}]                                   # ① 默认窗口平台
     if _qt_platform_env(ms).get('QT_QPA_PLATFORM'):
         cands.append({'QT_QPA_PLATFORM': 'offscreen'})   # ② 无桌面会话时兜底
@@ -2742,7 +2754,7 @@ def _pulu_piano_path(input_str: str, output_dir: str, custom: str = "") -> str:
         print(f"[pulu] 自检：残留属性=0 PDF汉字={cn}")
         if cn == 0:
             raise ValueError("自检未通过：PDF 中未检出任何中文（中文字体渲染失败）")
-        print(f"✅ PDF 已生成：{out}（{os.path.getsize(out)} 字节 · 酷狗钢琴谱反解 小提琴单行版）")
+        print(f"排版草稿：{out}（{os.path.getsize(out)} 字节 · 酷狗钢琴谱反解 小提琴单行版）")
         return out
     finally:
         try:
@@ -2983,7 +2995,7 @@ def _pulu_auto_pdf(url: str, output_dir: str, title: str, singer: str) -> str:
         cn = _pdf_cjk_count(out)
         if cn == 0:
             print("[pulu] ⚠ PDF 未检出中文（该曲可能无中文歌词）")
-        print(f"✅ PDF 已生成：{out}（{os.path.getsize(out)} 字节 · 单行小提琴版）")
+        print(f"排版草稿：{out}（{os.path.getsize(out)} 字节 · 单行小提琴版）")
         return out
     finally:
         try:
@@ -3272,7 +3284,7 @@ def process_pulu(input_str: str, output_dir: str, custom: str = "",
                 print("[pulu] ⚠ 未提取到歌词（该谱可能本就没有对轴歌词）")
             if cn == 0:
                 raise ValueError("自检未通过：简谱 PDF 中未检出任何中文（字体渲染失败）")
-            print(f"✅ PDF 已生成：{out}（{os.path.getsize(out)} 字节 · 酷狗 {level} · "
+            print(f"排版草稿：{out}（{os.path.getsize(out)} 字节 · 酷狗 {level} · "
                   f"{cfg['label']}）")
             return out
 
@@ -3327,7 +3339,7 @@ def process_pulu(input_str: str, output_dir: str, custom: str = "",
             print("[pulu] ⚠ 未提取到歌词（酷狗侧该谱可能本就没有对轴歌词）")
         if cn == 0:
             raise ValueError("自检未通过：PDF 中未检出任何中文（中文字体渲染失败）")
-        print(f"✅ PDF 已生成：{out}（{os.path.getsize(out)} 字节 · 酷狗 {level} · {cfg['label']}）")
+        print(f"排版草稿：{out}（{os.path.getsize(out)} 字节 · 酷狗 {level} · {cfg['label']}）")
         return out
     finally:
         try:
@@ -3339,8 +3351,25 @@ def process_pulu(input_str: str, output_dir: str, custom: str = "",
 
 def extract_generic(html: str):
     """通用兜底：抓取所有图片 URL，交由尺寸/体积筛选。"""
-    pat = re.compile(r'src="(https?://[^"]+\.(?:png|jpe?g))"', re.I)
-    return list(dict.fromkeys(u.split("?")[0] for u in pat.findall(html)))
+    from html.parser import HTMLParser
+
+    class Images(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            if tag != "img":
+                return
+            attr = dict(attrs)
+            url = attr.get("data-src") or attr.get("src") or ""
+            if not re.match(r"^https?://.+\.(?:png|jpe?g|webp)(?:\?|$)", url, re.I):
+                return
+            # 明确标记为图标或头像的小图不属于候选谱页。
+            roles = (attr.get("class") or "").lower().split()
+            if any(role in {"icon", "avatar", "logo", "emoji"} for role in roles):
+                return
+            urls.setdefault(url, None)
+
+    urls = {}
+    Images().feed(html)
+    return list(urls)
 
 
 def extract_urls(input_str: str):
@@ -3412,16 +3441,18 @@ def drop_cover_page(images: list) -> list:
     return images
 
 
-def process_images(urls, is_tan8=False, max_pages=12):
+def process_images(urls, is_tan8=False, max_pages=48, *, explicit=False):
     """下载→筛选→透明/绿底→缩放→封面剔除，返回 RGB 图列表。"""
     from PIL import Image
     out = []
-    for url in urls[:max_pages]:
+    if len(urls) > 200:
+        raise ValueError("网页图片超过 200 张，请改用图片直链或本地合并。")
+    for url in urls:
         try:
-            data = download_bytes(url.split("?")[0])
+            data = download_bytes(url)
             img = Image.open(io.BytesIO(data))
             w, h = img.size
-            if not is_score_candidate(len(data), w, h):
+            if not explicit and not is_score_candidate(len(data), w, h):
                 continue
             img = handle_transparent(img)
             if is_tan8:
@@ -3430,8 +3461,10 @@ def process_images(urls, is_tan8=False, max_pages=12):
             out.append(img)
             print(f"  ✓ {os.path.basename(url)[:34]:34} → {img.size[0]}×{img.size[1]}")
         except Exception as e:
-            print(f"  ✗ 跳过 {url[:40]}: {e}")
-    return drop_cover_page(out)
+            raise ValueError("候选图片读取失败，已停止导出以免缺页。") from e
+        if len(out) > max_pages:
+            raise ValueError(f"有效谱页超过 {max_pages} 张，请分批处理。")
+    return out if explicit else drop_cover_page(out)
 
 
 # ===================== 本地 =====================
@@ -3445,26 +3478,26 @@ def local_pdf(path: str):
     """已有 PDF：逐页转图 → 透明转白底 → 缩放。需 pymupdf。"""
     import fitz
     from PIL import Image
-    doc = fitz.open(path)
     imgs = []
-    for page in doc:
-        pix = page.get_pixmap(matrix=fitz.Matrix(3, 3))
-        img = Image.open(io.BytesIO(pix.tobytes("png")))
-        img = handle_transparent(img)
-        imgs.append(resize_standard(img))
-    doc.close()
+    with fitz.open(path) as doc:
+        if not doc.is_pdf or doc.needs_pass or doc.is_repaired or not doc.page_count:
+            raise ValueError("输入 PDF 已损坏、加密或没有页面")
+        for page in doc:
+            pix = page.get_pixmap(matrix=fitz.Matrix(3, 3))
+            img = Image.open(io.BytesIO(pix.tobytes("png")))
+            imgs.append(resize_standard(handle_transparent(img)))
     return imgs
 
 
 # ===================== PDF =====================
 def to_pdf(images, output_path: str):
-    """RGB 图列表 → 300 DPI 标准 PDF（无损封装）。"""
+    """RGB 图列表 → 300 DPI 标准 PDF。"""
     if not images:
         raise ValueError("无有效曲谱图片")
     rgb = [im.convert("RGB") for im in images]
     first, rest = rgb[0], rgb[1:]
     save_kw = dict(save_all=True, append_images=rest, resolution=PDF_DPI) if rest else dict(resolution=PDF_DPI)
-    first.save(output_path, "PDF", **save_kw)
+    first.save(output_path, "PDF", quality=PDF_QUALITY, **save_kw)
     return output_path
 
 
@@ -3625,22 +3658,24 @@ def derive_name(input_str: str, html_text: str = "", theme: str = "", custom: st
 def _run_multi(input_str: str, output_dir: str, theme: str, custom: str):
     """多路径按序合并：队列项内多张图/多个 PDF 合并为一份 PDF。
     input_str 用 \\u001e (ASCII RS) 分隔多个绝对路径，前端拖拽排序后用此编码传参。"""
-    paths = [p.strip() for p in input_str.split("\u001e") if p.strip()]
+    paths = [p.strip() for p in input_str.split("\u001e")]
     print(f"[来源] 多文件合并（{len(paths)} 项）")
     images = []
     for i, p in enumerate(paths):
         try:
             if p.lower().endswith(".pdf") and os.path.isfile(p):
                 sub = local_pdf(p)
+                if not sub:
+                    raise ValueError("PDF 没有可用页面")
                 images.extend(sub)
                 print(f"  [{i+1}/{len(paths)}] {os.path.basename(p)} → {len(sub)} 页")
             elif os.path.isfile(p) and p.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")):
                 images.append(resize_standard(_open_local(p)))
                 print(f"  [{i+1}/{len(paths)}] {os.path.basename(p)} → 1 页")
             else:
-                print(f"  ⚠ [{i+1}/{len(paths)}] 跳过未知：{p[:80]}")
+                raise ValueError("文件不存在或格式不支持")
         except Exception as e:
-            print(f"  ⚠ [{i+1}/{len(paths)}] {os.path.basename(p)} 失败：{e}")
+            raise ValueError(f"第 {i+1}/{len(paths)} 项 {os.path.basename(p)} 读取失败，未导出：{e}") from e
     if not images:
         print("⚠ 多路径模式全部文件处理失败，退出。")
         return None
@@ -3673,7 +3708,7 @@ def _run_multi(input_str: str, output_dir: str, theme: str, custom: str):
             print(f"[元数据] 已写入：曲={mt or '-'} 歌手={ma or '-'} 专辑={malb or '-'}")
     except Exception as e:
         print(f"[元数据] 写入跳过：{e}")
-    print(f"✅ PDF 已生成：{out}（{len(images)} 页 · {TARGET_WIDTH}px · {PDF_DPI}DPI）")
+    print(f"排版草稿：{out}（{len(images)} 页 · {TARGET_WIDTH}px · {PDF_DPI}DPI）")
     return out
 
 
@@ -3691,14 +3726,64 @@ def write_meta(pdf_path: str):
         print(f"[元数据] 写入跳过：{e}")
 
 
+def _publish_pdf(draft, directory):
+    """Publish a validated file without replacing an existing name."""
+    import fitz
+    with fitz.open(draft) as doc:
+        if not doc.is_pdf or doc.needs_pass or not doc.page_count or doc.is_repaired:
+            raise ValueError("生成的 PDF 不完整，原件已保留。")
+        for page in doc:
+            if page.rect.is_empty:
+                raise ValueError("PDF 页面尺寸无效，原件已保留。")
+        pages = doc.page_count
+    for number in range(1, 10001):
+        name = draft.name if number == 1 else f"{draft.stem} ({number}).pdf"
+        dest = directory / name
+        try:
+            if os.name == "nt":
+                os.rename(draft, dest)  # Windows refuses an existing destination.
+            else:
+                os.link(draft, dest)
+        except FileExistsError:
+            continue
+        print(f"✅ PDF 已生成：{dest}（{pages} 页）")
+        return str(dest)
+    raise FileExistsError("同名文件过多，请更换输出名称。")
+
+
 def run(input_str: str, output_dir: str, theme: str = "", custom: str = "",
-        captcha_ans: str = ""):
-    """处理主入口。captcha_ans：词曲网 WAF 验证码手动答案（前端弹窗输入，可选）。"""
+        captcha_ans: str = "", cookie: str = ""):
+    if not str(output_dir).strip():
+        raise ValueError("请先选择输出目录")
+    directory = Path(output_dir).resolve()
+    if not directory.is_dir():
+        raise ValueError("输出目录已移动或不可用，请重新选择曲库。")
+    with tempfile.TemporaryDirectory(prefix=".score-stage-", dir=directory,
+                                     ignore_cleanup_errors=True) as stage:
+        result = _render_task(input_str, stage, theme, custom, captcha_ans, cookie)
+        if not result:
+            return None
+        draft = Path(result)
+        if draft.resolve().parent != Path(stage).resolve() or draft.suffix.lower() != ".pdf":
+            raise ValueError("输出文件位置或格式异常，未发布。")
+        return _publish_pdf(draft, directory)
+
+
+def _render_task(input_str, output_dir, theme, custom, captcha_ans, cookie):
     # 多路径合并模式（队列项多文件按序合一份 PDF），优先于所有其他分支
     if "\u001e" in input_str:
-        return _run_multi(input_str, output_dir, theme, custom)
+        pages = input_str.split("\u001e")
+        if all(re.fullmatch(r"https?://\S+\.(?:png|jpe?g|webp)(?:\?\S*)?", p, re.I) for p in pages):
+            input_str = " ".join(pages)
+        elif any(re.match(r"https?://", p, re.I) for p in pages):
+            raise ValueError("请用「新建曲谱」将网页链接和本地文件分别处理。")
+        else:
+            return _run_multi(input_str, output_dir, theme, custom)
     # 整段分享文本 → 抽取链接（手机 App 的「分享」会带上中文前缀与后缀）
-    _u = extract_url(input_str)
+    parts = input_str.split()
+    direct = len(parts) > 1 and all(re.match(r"^https?://\S+\.(?:png|jpe?g|webp)(?:$|\?)", p, re.I)
+                                    for p in parts)
+    _u = " ".join(parts) if direct else extract_url(input_str)
     if _u != input_str.strip():
         print(f"[来源] 已从分享文本中识别出链接：{_u}")
         input_str = _u
@@ -3717,7 +3802,7 @@ def run(input_str: str, output_dir: str, theme: str = "", custom: str = "",
             and " " not in input_str.strip()):
         # 单张图片直链（词曲网被云锁拦时的通道：图片 CDN 不过滤，浏览器里复制图片地址即可）
         print("[来源] 图片直链")
-        images = process_images([input_str], is_tan8=False)
+        images = process_images([input_str], explicit=True)
     elif " " in input_str.strip() and all(
             re.match(r"^https?://\S+\.(?:png|jpe?g|jpg|webp)($|\?)", u.lower()) for u in input_str.split()):
         # 多张图片直链（空格分隔一组）：全部下载合并为一份 PDF（词曲网「查看剩余」多页图通道）
@@ -3726,9 +3811,12 @@ def run(input_str: str, output_dir: str, theme: str = "", custom: str = "",
         images = []
         for u in urls:
             try:
-                images.extend(process_images([u], is_tan8=False))
+                pages = process_images([u], explicit=True)
+                if not pages:
+                    raise ValueError("图片未通过页面检查")
+                images.extend(pages)
             except Exception as e:
-                print(f"  ⚠ {u.split('/')[-1]} 下载失败：{e}")
+                raise ValueError(f"第 {len(images)+1} 张图片失败，未合并。") from e
         if not images:
             print("⚠ 全部图片直链下载失败，退出。")
             return None
@@ -3740,8 +3828,9 @@ def run(input_str: str, output_dir: str, theme: str = "", custom: str = "",
             out = process_pulu(input_str, output_dir, custom=custom)
             write_meta(out)
             return out
-        ktvc8 = "ktvc8.com" in input_str.lower()
-        cookie = os.environ.get("SCORE_KTVC8_COOKIE", "")
+        ktvc8 = _cookie_origin(input_str)
+        if not ktvc8:
+            cookie = ""
         # 词曲网移动端 SSL 不稳定 + WAF 严，自动切桌面版
         if ktvc8 and "/mobile/" in input_str:
             desktop_url = re.sub(r'/mobile/(\d+_\d+\.html)', r'/article/article_\1', input_str)
@@ -3749,6 +3838,8 @@ def run(input_str: str, output_dir: str, theme: str = "", custom: str = "",
             print(f"[来源] 词曲网移动端 → 桌面版: {desktop_url}")
             input_str = desktop_url
         html = fetch_html(input_str, cookie=cookie)
+        # Keep user credentials out of browser helpers and verification requests.
+        page_cookie, cookie = cookie, ""
         # 虫虫钢琴：ccmz 完整曲谱（付费预览图绕过）→ 与酷狗同规范的单行小提琴版
         if "gangqinpu.com" in input_str.lower() and ".ccmz" in html:
             print("[来源] 虫虫钢琴（ccmz · 单行小提琴版）")
@@ -3781,7 +3872,6 @@ def run(input_str: str, output_dir: str, theme: str = "", custom: str = "",
                         print("[来源] 词曲网（云锁验证码已确认）")
                     else:
                         raise ValueError(
-                            "KTVC8_CAPTCHA=RETRY\n"
                             "验证码输入不正确，请重新查看验证码后再试。")
                 #   ② 无手动答案：先 OCR 自动（4 轮），失败走 @ask 同会话弹窗
                 else:
@@ -3795,7 +3885,6 @@ def run(input_str: str, output_dir: str, theme: str = "", custom: str = "",
                                 input_str, cookie, manual_ans="@ask")
                             if not real_html:
                                 raise ValueError(
-                                    f"KTVC8_CAPTCHA={cap_path}\n"
                                     "词曲网验证码输入超时或已取消。")
                             html = real_html
                             cookie = waf_cookie if waf_cookie else cookie
@@ -3838,16 +3927,19 @@ def run(input_str: str, output_dir: str, theme: str = "", custom: str = "",
                 pages = ktvc8_page_urls(input_str, html)
                 images = []
                 for p_url in pages:
-                    p_html = html if p_url == input_str else fetch_html(p_url, cookie=cookie)
+                    p_html = html if p_url == input_str else fetch_html(p_url, cookie=page_cookie)
                     if is_waf_page(p_html):
-                        break
+                        raise ValueError("后续页面暂不可读，已停止导出。")
                     imgs = _ktvc8_imgs(p_html)
                     if len(imgs) <= 1:
                         imgs = _ktvc8_probe_next(imgs, cookie=cookie)
                         if len(imgs) > 1:
                             print(f"  页 {p_url.rsplit('/', 1)[-1]}: 编号探测补齐 {len(imgs)} 张")
                     print(f"  页 {p_url.rsplit('/', 1)[-1]}: 候选 {len(imgs)} 张")
-                    images.extend(process_images(imgs, is_tan8=False))
+                    page_images = process_images(imgs, is_tan8=False)
+                    if not page_images and len(pages) > 1:
+                        raise ValueError("分页中存在空页，已停止导出。")
+                    images.extend(page_images)
                 if not images:
                     # 新结构兜底：谱图由 show_neirong() 动态注入，URL 藏在 showvisitjs.asp
                     # 返回的 JS 里（需先过 /plcms.asp 滑动验证）。纯 HTTP，优先于浏览器引擎。
@@ -3910,7 +4002,7 @@ def run(input_str: str, output_dir: str, theme: str = "", custom: str = "",
     to_pdf(images, out)
     # 自动写入 PDF /Info 元数据（曲名/歌手/专辑），等价于 MP3 的 ID3，使曲库与播放器可读
     write_meta(out)
-    print(f"✅ PDF 已生成：{out}（{len(images)} 页 · {TARGET_WIDTH}px · {PDF_DPI}DPI）")
+    print(f"排版草稿：{out}（{len(images)} 页 · {TARGET_WIDTH}px · {PDF_DPI}DPI）")
     return out
 
 
@@ -4111,11 +4203,11 @@ def env_doctor() -> dict:
 
     # ⑤ 虫虫钢琴渲染引擎（随安装包分发）
     eng = _find_ccmz_engine()
-    if eng:
-        items.append(_env_item('ccmz_engine', '虫虫钢琴引擎', 'ok', os.path.dirname(eng)))
+    if eng and _find_node() and (Path(eng).parent / 'node_modules/puppeteer-core/package.json').is_file():
+        items.append(_env_item('ccmz_engine', '网页辅助组件', 'ok', 'Node.js · 虫虫排版请使用 MuseScore 4'))
     else:
-        items.append(_env_item('ccmz_engine', '虫虫钢琴引擎', 'bad',
-                               '软件资源缺失，虫虫钢琴链接不可用',
+        items.append(_env_item('ccmz_engine', '网页辅助组件', 'bad',
+                               '网页辅助组件缺失，请重新解压或安装',
                                fixable=True, fix_label='重新检测', action='none'))
 
     need = [i for i in items if i['status'] != 'ok']
@@ -4313,16 +4405,26 @@ def _env_install_musescore(repair: bool) -> dict:
         return {'ok': False,
                 'message': '无法连接下载源（可能网络受限）。'
                            '请连上网络后重试。'}
-    dst = os.path.join(tempfile.gettempdir(), name)
-    need = (not os.path.isfile(dst)) or os.path.getsize(dst) != size
-    if need:
-        _env_progress('download', 0, f'正在下载官方安装包（约 {size // 1048576} MB）…')
-        err = _env_download_pkg(url, dst, size, sha)
-        if err:
-            _env_progress('error', 0, '下载失败')
-            return {'ok': False, 'message': f'安装包下载失败：{err}。请检查网络后重试。'}
-    else:
-        print('[env] 复用已下载的安装包')
+    import hashlib
+    def valid(path):
+        if not path.is_file() or path.stat().st_size != size:
+            return False
+        with path.open('rb') as stream:
+            return hashlib.file_digest(stream, 'sha256').hexdigest() == sha.lower()
+
+    if size <= 0 or not re.fullmatch(r'[0-9a-fA-F]{64}', sha):
+        _env_progress('error', 0, '缺少官方校验值')
+        return {'ok': False, 'message': '缺少官方校验值，请从 MuseScore 官网手动安装。'}
+    cache = Path(tempfile.gettempdir()) / ('ScoreStudio-' + sha.lower() + '.msi')
+    if not valid(cache):
+        with tempfile.TemporaryDirectory(dir=cache.parent) as stage:
+            part = Path(stage) / 'download.msi'
+            err = _env_download_pkg(url, str(part), size, sha)
+            if err or not valid(part):
+                _env_progress('error', 0, '下载或校验失败')
+                return {'ok': False, 'message': err or '安装包校验失败'}
+            os.replace(part, cache)
+    dst = str(cache)
 
     _env_progress('install', 100, '正在安装，若弹出系统提示请点「是」…')
     args = f'/i "{dst}" /qb /norestart'
@@ -4381,7 +4483,7 @@ def env_progress_read() -> dict:
 def main():
     ap = argparse.ArgumentParser(description="Score Studio 曲谱处理管道")
     ap.add_argument("--input", help="链接 / 本地图片文件夹 / 本地 PDF")
-    ap.add_argument("--output-dir", default=r"G:\Lin_File\Documents\曲谱")
+    ap.add_argument("--output-dir", default="")
     ap.add_argument("--theme", default="", help="追加到文件名的额外标签（可选）")
     ap.add_argument("--name", default="", help="自定义文件名（不含扩展名）")
     ap.add_argument("--cookie", default="", help="网站 Cookie（词曲网 ktvc8 云锁会话，可选）")
@@ -4397,8 +4499,7 @@ def main():
     ap.add_argument("--env-progress", action="store_true", help="读取安装进度")
     args = ap.parse_args()
 
-    if args.cookie:
-        os.environ["SCORE_KTVC8_COOKIE"] = args.cookie
+    session_cookie = os.environ.pop("SCORE_KTVC8_COOKIE", "") or args.cookie
     if args.sheet_kind:
         global PULU_WANT_SHEET
         if args.sheet_kind not in PULU_SHEET_KINDS:
@@ -4423,9 +4524,10 @@ def main():
     if not args.input:
         ap.error("需提供 --input 或 --selftest")
     out = run(args.input, args.output_dir, theme=args.theme, custom=args.name,
-              captcha_ans=args.captcha)
+              captcha_ans=args.captcha, cookie=session_cookie)
     if out is None:
-        print("未生成 PDF：若提示命名失败，请补充 --name 指定曲名后重试。")
+        raise SystemExit("未生成 PDF，请检查输入和命名。")
+    print("SCORE_RESULT=" + json.dumps({"path": out}))
 
 
 if __name__ == "__main__":

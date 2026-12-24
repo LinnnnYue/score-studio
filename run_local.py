@@ -16,7 +16,7 @@ Score Studio · 本地运行服务器（骨架验证用）
 
 import argparse
 import base64
-import io
+import subprocess
 import json
 import os
 import re
@@ -31,7 +31,6 @@ UPLOAD_DIR = os.path.join(os.path.expanduser("~"), ".score-studio-uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 sys.path.insert(0, HERE)
 
-import sheet_pipeline as sp  # noqa: E402
 import library_ops as libops  # noqa: E402
 
 
@@ -178,26 +177,27 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"ok": False, "error": f"请求解析失败：{e}"})
 
         inp = payload.get("input", "")
-        out = payload.get("output_dir", r"G:\Lin_File\Documents\曲谱")
+        out = payload.get("outputDir") or payload.get("output_dir")
         theme = payload.get("theme", "")
         name = payload.get("name", "")
         kind = payload.get("sheetKind", "")
-        if kind and kind in sp.PULU_SHEET_KINDS:
-            sp.PULU_WANT_SHEET = kind      # 前端设置 → 酷狗曲谱输出谱种
-
-        buf = io.StringIO()
-        old = sys.stdout
-        sys.stdout = buf
+        if not out or not inp:
+            return self._send(400, {"ok": False, "error": "请选择输入和输出目录"})
+        cmd = [sys.executable, os.path.join(HERE, "sheet_pipeline.py"),
+               "--input", inp, "--output-dir", out, "--theme", theme, "--name", name]
+        if kind:
+            cmd.extend(["--sheet-kind", kind])
         try:
-            res_path = sp.run(inp, out, theme=theme, custom=name)
-            ok = res_path is not None
-        except Exception as e:  # noqa: BLE001
-            sys.stdout = old
-            log = buf.getvalue()
-            return self._send(200, {"ok": False, "path": None, "log": log, "error": str(e)})
-        sys.stdout = old
-        log = buf.getvalue()
-        return self._send(200, {"ok": ok, "path": res_path, "log": log, "error": None})
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=300,
+                                  env={**os.environ, "PYTHONUTF8": "1", "SCORE_KTVC8_COOKIE": ""})
+            log, marker, data = proc.stdout.rpartition("SCORE_RESULT=")
+            if proc.returncode or not marker:
+                raise ValueError(proc.stderr or proc.stdout or "处理失败")
+            path = json.loads(data)["path"]
+            return self._send(200, {"ok": True, "path": path, "log": log})
+        except (ValueError, OSError, KeyError, subprocess.TimeoutExpired) as exc:
+            return self._send(200, {"ok": False, "error": str(exc)})
 
     def _handle_upload(self):
         try:
