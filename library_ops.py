@@ -24,6 +24,8 @@ Score Studio · 曲库与巡检后端操作（单一真相源）
 """
 
 import argparse
+import tempfile
+from pathlib import Path
 import base64
 import json
 import os
@@ -375,26 +377,21 @@ def write_pdf_metadata(path: str, title: str = None, artist: str = None,
     fitz = _fitz()
     if not fitz:
         return False
-    tmp = path + '.meta.tmp'
     try:
-        doc = fitz.open(path)
-        md = dict(doc.metadata or {})
-        if title is not None:
-            md['title'] = title
-        if artist is not None:
-            md['author'] = artist
-        if album is not None:
-            md['subject'] = album
-        doc.set_metadata(md)
-        doc.save(tmp)
-        doc.close()
-        os.replace(tmp, path)
+        with tempfile.TemporaryDirectory(dir=Path(path).parent, prefix='.score-meta-') as stage:
+            tmp = os.path.join(stage, 'edited.tmp')
+            with fitz.open(path) as doc:
+                if doc.needs_pass or doc.is_repaired or doc.metadata.get('encryption'):
+                    return False
+                md = dict(doc.metadata)
+                for key, value in [('title', title), ('author', artist), ('subject', album)]:
+                    if value is not None:
+                        md[key] = value
+                doc.set_metadata(md)
+                doc.save(tmp)
+            os.replace(tmp, path)
         return True
     except Exception:
-        try:
-            os.remove(tmp)
-        except Exception:
-            pass
         return False
 
 
@@ -452,9 +449,14 @@ def _entry_for(full: str, rel: str, base: str, with_text: bool) -> dict:
     text = first_page_text(full) if with_text else ''
     detected = detect_theme(text) if text else ''
     # 巡检时读取 PDF /Info 元数据，作为文件名解析的补充数据源（等价于读 ID3）
-    meta = read_pdf_metadata(full) if with_text else {}
+    meta = read_pdf_metadata(full)
+    fields = (meta.get('title', ''), meta.get('author', ''), meta.get('subject', ''))
+    matched = bool(fields[0]) and build_name(*fields) == base
+    if matched:
+        title, artist, album = fields
     return {
         'rel': rel,
+        'matched_fields': matched,
         'name': os.path.basename(full),
         'title': title,
         'artist': artist,
@@ -500,7 +502,7 @@ def build_index(dir_path: str, with_text: bool = False, force: bool = False) -> 
                 # 旧格式按 name 缓存；仅顶层文件（rel==name）可安全迁移
                 for x in old_list:
                     if isinstance(x, dict) and x.get('name'):
-                        old[x['name']] = x
+                        old[x.get('rel') or x['name']] = x
         except Exception:
             old = {}
 
@@ -513,11 +515,13 @@ def build_index(dir_path: str, with_text: bool = False, force: bool = False) -> 
         if not cached and rel == filename:
             # 旧缓存用 name 作 key，顶层文件可命中
             cached = old.get(filename)
-        if cached and cached.get('key') == key and not force:
-            if with_text and not cached.get('text_excerpt'):
+        if cached and 'matched_fields' in cached and cached.get('key') == key and not force:
+            if with_text and not cached.get('text_checked'):
                 # 巡检需要文字但缓存为空 → 重新抽取
                 try:
-                    result.append(_entry_for(full, rel, base, with_text))
+                    refreshed = _entry_for(full, rel, base, with_text)
+                    refreshed['text_checked'] = True
+                    result.append(refreshed)
                 except Exception:
                     e = dict(cached); e['rel'] = rel; result.append(e)
             else:
@@ -526,7 +530,9 @@ def build_index(dir_path: str, with_text: bool = False, force: bool = False) -> 
                 result.append(e)
         else:
             try:
-                result.append(_entry_for(full, rel, base, with_text))
+                fresh = _entry_for(full, rel, base, with_text)
+                fresh['text_checked'] = with_text
+                result.append(fresh)
             except Exception:
                 # 单文件解析失败：放一条最小占位，不拖累整体
                 result.append({
@@ -535,11 +541,17 @@ def build_index(dir_path: str, with_text: bool = False, force: bool = False) -> 
                     'text_excerpt': '', 'det_theme': '',
                 })
     # 回写索引（仅当前存在的文件）
+    tmp = None
     try:
-        with open(idx_path, 'w', encoding='utf-8') as f:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=cache_root,
+                                         delete=False) as f:
+            tmp = f.name
             json.dump(result, f, ensure_ascii=False)
-    except Exception:
-        pass
+        os.replace(tmp, idx_path)
+    except OSError as exc:
+        print(f"曲库索引写入失败：{exc}", file=sys.stderr)
+        if tmp:
+            Path(tmp).unlink(missing_ok=True)
     return result
 
 
@@ -657,6 +669,9 @@ def inspect_library(dir_path: str) -> list:
         local_cat = (local_tag.get('category', '') if local_tag else '') \
             or (detect_theme(text) if text else '')
         sug_album = cur_album or meta_album or local_album
+        if e.get('matched_fields'):
+            cur_t, cur_a, cur_album = meta_t, meta_a, meta_album
+            sug_t, sug_a, sug_album = cur_t, cur_a, cur_album
         sug_name = build_name(sug_t, sug_a, sug_album)
         normalized_current = normalize_filename(base)
 
@@ -665,6 +680,8 @@ def inspect_library(dir_path: str) -> list:
 
         rows.append({
             'rel': f,
+            'root': os.path.realpath(dir_path),
+            'key': e.get('key', ''),
             'name': os.path.basename(f),
             'cur_title': cur_t,
             'cur_artist': cur_a,
@@ -1146,16 +1163,39 @@ def rename_items(dir_path: str, pairs):
             results.append({'old': old, 'ok': False, 'error': '空参数'})
             continue
 
-        src = os.path.join(dir_path, old)
-        dst = os.path.join(dir_path, new)
+        try:
+            root = Path(dir_path).resolve(strict=True)
+            if not dir_path or str(root) != p.get('root'):
+                raise ValueError("曲库目录已切换，请重新扫描")
+            before, after = Path(old), Path(new)
+            if (before.is_absolute() or after.is_absolute() or before.drive or after.drive
+                    or '..' in before.parts or before.parent != after.parent
+                    or before.suffix.lower() != '.pdf' or after.suffix.lower() != '.pdf'
+                    or ':' in old + new):
+                raise ValueError("只允许在原目录内重命名 PDF")
+            source = root / before
+            resolved = source.resolve(strict=True)
+            if not resolved.is_relative_to(root) or source.is_symlink() or not source.is_file():
+                raise ValueError("文件不在当前曲库或不是普通文件")
+            src, dst = str(resolved), str(resolved.with_name(after.name))
+            if not p.get('key') or _file_key(src) != p['key']:
+                raise ValueError("文件已变化，请重新扫描")
+        except (OSError, ValueError, RuntimeError) as exc:
+            results.append({'old': old, 'ok': False, 'error': str(exc)})
+            continue
         if not os.path.exists(src):
             results.append({'old': old, 'ok': False, 'error': '源文件不存在'})
             continue
-        if os.path.exists(dst):
+        if os.path.lexists(dst):
             results.append({'old': old, 'ok': False, 'error': '目标已存在，跳过以防覆盖'})
             continue
 
         try:
+            fields = p.get('fields')
+            if fields is not None and (not isinstance(fields, dict) or
+                    not all(isinstance(fields.get(k), str) for k in ('title', 'artist', 'album'))):
+                raise ValueError('预览字段无效，请重新扫描')
+            original = read_pdf_metadata(src) if fields else {}
             os.rename(src, dst)
             # 清理旧缓存（缓存按 basename 命名；rel 含子目录前缀时须取 basename）
             old_base = os.path.basename(os.path.splitext(old)[0])
@@ -1165,15 +1205,16 @@ def rename_items(dir_path: str, pairs):
             cleaned_bases.add(old_base)
             cleaned_bases.add(new_base)
             # 巡检插入信息：把曲名/歌手/专辑写入 PDF /Info（等价于 MP3 的 ID3）
-            try:
-                nb = os.path.splitext(new)[0]
-                mt, ma, malb = smart_split(os.path.basename(nb))
-                if mt or ma or malb:
-                    write_pdf_metadata(dst, title=mt or None, artist=ma or None,
-                                       album=malb or None)
-            except Exception:
-                pass
-            results.append({'old': old, 'ok': True, 'new': new})
+            result = {'old': old, 'ok': True, 'new': new}
+            undo = dict(old=new, new=old, root=str(root))
+            if fields and not write_pdf_metadata(dst, title=fields['title'],
+                                                 artist=fields['artist'], album=fields['album']):
+                result['warning'] = '文件已改名，元数据写入失败'
+            elif original:
+                undo['fields'] = dict(title=original['title'], artist=original['author'],
+                                      album=original['subject'])
+            result['undo'] = dict(undo, key=_file_key(dst))
+            results.append(result)
         except Exception as e:
             results.append({'old': old, 'ok': False, 'error': str(e)})
 
@@ -1232,7 +1273,7 @@ def main():
 
     rn = sub.add_parser('rename', help='执行批量重命名')
     rn.add_argument('--dir', required=True)
-    rn.add_argument('--payload', required=True,
+    rn.add_argument('--payload', default='',
                     help='JSON 数组：[{"old":"原","new":"新"}]')
 
     wt = sub.add_parser('albumtag', help='联网识别真实专辑归属')
@@ -1264,7 +1305,7 @@ def main():
                 _write_empty_diag(args.dir)
             print(json.dumps(rows, ensure_ascii=False))
         elif args.action == 'rename':
-            pairs = json.loads(args.payload)
+            pairs = json.loads(args.payload or sys.stdin.read())
             print(json.dumps(rename_items(args.dir, pairs), ensure_ascii=False))
         elif args.action == 'albumtag':
             print(json.dumps(album_tag(args.title, args.artist), ensure_ascii=False))

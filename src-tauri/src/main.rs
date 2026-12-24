@@ -231,6 +231,11 @@ fn run_child_timeout(
     cmd: &mut Command,
     input: Option<&str>,
 ) -> Result<(std::process::ExitStatus, String, String), RunErr> {
+    let timeout = if cmd.get_args().any(|arg| arg == "--env-autoinstall") {
+        std::time::Duration::from_secs(1800)
+    } else {
+        PROC_TIMEOUT
+    };
     let mut child: Child = cmd
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -271,14 +276,14 @@ fn run_child_timeout(
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if start.elapsed() >= PROC_TIMEOUT {
+                if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait(); // 回收进程；随后读取线程读至 EOF 自然结束
                     let _ = out_handle.join();
                     let _ = err_handle.join();
                     return Err(RunErr {
                         code: -2,
-                        message: "子进程执行超时（120s），已强制终止".to_string(),
+                        message: format!("操作超时（{} 秒），请检查任务状态后重试", timeout.as_secs()),
                     });
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -433,17 +438,18 @@ async fn process_scores(
                 cmd.env("SCORE_KTVC8_COOKIE", ck.trim());
             }
         }
-        if let Some(ca) = captcha {
-            if !ca.trim().is_empty() {
-                cmd.arg("--captcha").arg(ca.trim());
-            }
-        }
         // 前端已支持验证码弹窗（同会话 @ask 模式）：允许 Python 在自动识别失败时挂起等答案文件
         cmd.env("SCORE_KTVC8_INTERACTIVE", "1");
         if python == "py" {
             cmd.arg("-3");
         }
-        cmd.arg(&script)
+        cmd.arg(&script);
+        if let Some(ca) = captcha {
+            if !ca.trim().is_empty() {
+                cmd.arg("--captcha").arg(ca.trim());
+            }
+        }
+        cmd
             .arg("--input")
             .arg(&input)
             .arg("--output-dir")
@@ -505,7 +511,7 @@ async fn process_scores(
             match child.try_wait() {
                 Ok(Some(st)) => break st.success(),
                 Ok(None) => {
-                    if start.elapsed() >= PROC_TIMEOUT {
+                    if start.elapsed() >= std::time::Duration::from_secs(900) {
                         let _ = child.kill();
                         let _ = child.wait();
                         let _ = out_handle.join();
@@ -514,7 +520,7 @@ async fn process_scores(
                             ok: false,
                             path: None,
                             log: String::new(),
-                            error: Some("子进程执行超时（120s），已强制终止".to_string()),
+                            error: Some("处理超过 15 分钟，已终止，请检查输出目录".to_string()),
                         };
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -534,20 +540,18 @@ async fn process_scores(
         let out = out_handle.join().unwrap_or_default();
         let err = err_handle.join().unwrap_or_default();
         let combined = format!("{}{}", out, err);
-        let path = if ok_status && combined.contains("✅") {
-            combined
-                .split("✅ PDF 已生成：")
-                .nth(1)
-                .and_then(|s| s.lines().next())
-                .map(|s| s.trim().to_string())
-        } else {
-            None
-        };
+        let path = out.lines().last()
+            .and_then(|line| line.strip_prefix("SCORE_RESULT="))
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+            .and_then(|v| v.get("path")?.as_str().map(str::to_owned))
+            .filter(|p| ok_status && std::path::Path::new(p).is_file());
+        let ok = path.is_some();
         ProcessResult {
-            ok: ok_status && path.is_some(),
+            ok,
             path,
-            log: out,
-            error: if ok_status && combined.contains("✅") { None } else { Some(combined.trim().to_string()) },
+            log: out.lines().filter(|line| !line.starts_with("SCORE_RESULT="))
+                .collect::<Vec<_>>().join("\n"),
+            error: if ok { None } else { Some(combined.trim().to_string()) },
         }
     }
 
@@ -707,7 +711,8 @@ async fn rename_items(app: tauri::AppHandle, dir: String, payload: String) -> St
     tauri::async_runtime::spawn_blocking(move || {
         let script = resolve_library_ops(&app);
         let dir = dir.trim().to_string();
-        run_python_json(&app, &script, &["rename", "--dir", &dir, "--payload", &payload])
+        let res = run_python_full_stdin(&app, &script, &["rename", "--dir", &dir], &payload);
+        if res.ok { res.out } else { serde_json::json!({"error": res.error}).to_string() }
     })
     .await
     .unwrap_or_else(|_| "{\"error\":\"后台任务调度失败\"}".into())
@@ -749,7 +754,14 @@ async fn album_tag_batch(app: tauri::AppHandle, items: String) -> String {
 async fn env_doctor(app: tauri::AppHandle) -> String {
     tauri::async_runtime::spawn_blocking(move || {
         let script = resolve_pipeline(&app);
+        if !std::path::Path::new(&script).is_file() {
+            return serde_json::json!({"ok":false,"items":[],"error":"缺少处理脚本，请完整解压便携包或重新安装。"}).to_string();
+        }
         let out = run_python_json(&app, &script, &["--env-doctor"]);
+        if !out.lines().last().and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .is_some_and(|v| v["items"].is_array()) {
+            return serde_json::json!({"ok":false,"items":[],"error":"无法运行 Python 体检，请检查 python_dist 和脚本是否齐全，或重新安装。"}).to_string();
+        }
         let last = out.lines().last().unwrap_or("").trim().to_string();
         if last.starts_with('{') {
             last
@@ -845,6 +857,12 @@ fn apply_rounded_corners<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     }
 }
 
+#[tauri::command]
+async fn directory_available(dir: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || std::path::Path::new(&dir).is_dir())
+        .await.unwrap_or(false)
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -852,6 +870,7 @@ fn main() {
             process_scores,
             read_captcha_image,
             write_text_file,
+            directory_available,
             list_library,
             open_path,
             get_library,

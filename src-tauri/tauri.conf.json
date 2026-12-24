@@ -1,10 +1,10 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Score Studio",
-  "version": "0.3.14",
+  "version": "0.3.15",
   "identifier": "com.scorestudio.app",
   "build": {
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build && py -3 -X utf8 prepare_release.py",
     "frontendDist": "../dist"
   },
   "app": {
@@ -40,11 +40,13 @@
       }
     },
     "resources": {
+      "target/py-runtime": "python_dist",
       "../sheet_pipeline.py": "sheet_pipeline.py",
       "../jianpu_render.py": "jianpu_render.py",
       "../chord_diagram.py": "chord_diagram.py",
+      "../docs/THIRD_PARTY.md": "THIRD_PARTY.md",
       "../library_ops.py": "library_ops.py",
-      "resources/ccmz-engine": "ccmz-engine"
+      "target/web-runtime": "ccmz-engine"
     },
     "icon": [
       "icons/32x32.png",
