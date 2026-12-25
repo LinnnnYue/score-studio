@@ -670,7 +670,9 @@ def ktvc8_page_urls(input_url: str, html: str) -> list:
 # 提取 sheetImg 目录下的全部页 SVG → Edge headless 高清渲染 PNG → 复用 to_pdf。
 # Edge 是 Win10+ 系统自带（WebView2/浏览器），定位不到时清晰报错。
 def _find_edge() -> str:
-    cands = [
+    cands = [os.path.join(root, "Microsoft", "Edge", "Application", "msedge.exe")
+             for key in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")
+             if (root := os.environ.get(key))] + [
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     ]
@@ -1351,29 +1353,73 @@ def _pulu_strip_brand(x: str):
 
 def _pulu_set_title(x: str, title: str) -> str:
     """标题规范化：Pulu 原始标题是占位串（如 Piano Solo Score (Medium)），用歌名覆盖。"""
-    if '<work-title>' in x:
-        x = re.sub(r'<work-title>.*?</work-title>', f'<work-title>{title}</work-title>', x, flags=re.S)
-    elif '<work>' in x:
-        x = x.replace('<work>', f'<work><work-title>{title}</work-title>', 1)
-    if '<movement-title>' in x:
-        x = re.sub(r'<movement-title>.*?</movement-title>',
-                   f'<movement-title>{title}</movement-title>', x, flags=re.S)
-    return x
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(x)
+    work = root.find('work')
+    if work is None:
+        work = ET.Element('work')
+        root.insert(0, work)
+    node = work.find('work-title')
+    if node is None:
+        node = ET.SubElement(work, 'work-title')
+    node.text = title
+    movement = root.find('movement-title')
+    if movement is not None:
+        movement.text = title
+    return ET.tostring(root, encoding='unicode')
+
+
+def _staff_count(root):
+    return sum(max([1] + [int(n.text or 1) for n in part.findall('.//staves')
+                          + part.findall('.//note/staff')]) for part in root.findall('part'))
 
 
 def _pulu_keep_first_part(x: str):
-    """只保留第一个 <part>（旋律声部，带歌词）= 小提琴单行版。返回 (新文本, 裁掉数)。
-
-    MusicXML 没有「隐藏非空谱表」的表达，MuseScore 也不行 ——
-    所以要单行只能物理裁掉其余 part（这正是主上要的「只留第一行单轨 + 歌词」）。
-    """
-    ids = re.findall(r'<score-part id="([^"]+)">', x)
-    if len(ids) < 2:
-        return x, 0
-    for pid in ids[1:]:
-        x = re.sub(r'\s*<score-part id="%s">.*?</score-part>' % re.escape(pid), '', x, flags=re.S)
-        x = re.sub(r'\s*<part id="%s">.*?</part>' % re.escape(pid), '', x, flags=re.S)
-    return x, len(ids) - 1
+    """Keep the first part and the upper staff of common two-staff piano exports."""
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(x)
+    parts = root.findall('part')
+    if not parts:
+        raise ValueError("未找到可单独提取的旋律声部")
+    dropped = _staff_count(root) - 1
+    first = parts[0]
+    for part in parts[1:]:
+        root.remove(part)
+    listing = root.find('part-list')
+    if listing is not None:
+        for item in list(listing):
+            if item.tag == 'part-group' or (item.tag == 'score-part' and item.get('id') != first.get('id')):
+                listing.remove(item)
+    for measure in first.findall('measure'):
+        # Each backup starts a separate voice. Keep timing only for retained voices.
+        streams = [[]]
+        for item in list(measure):
+            if item.tag == 'backup':
+                streams.append([])
+            streams[-1].append(item)
+        kept = False
+        for stream in streams:
+            staffs = {el.findtext('staff', '1').strip() for el in stream if el.tag == 'note'}
+            if len(staffs) > 1:
+                raise ValueError("同一声部跨谱表，无法可靠分离旋律，请选择钢琴大谱表。")
+            lower = bool(staffs and '1' not in staffs)
+            for el in stream:
+                if el.tag == 'attributes':
+                    for attr in list(el):
+                        if attr.tag == 'staves':
+                            attr.text = '1'
+                        elif attr.tag in ('clef','key','time','staff-details','transpose','measure-style') and attr.get('number','1') != '1':
+                            el.remove(attr)
+                elif el.tag == 'backup':
+                    if lower or not kept:
+                        measure.remove(el)
+                elif (el.findtext('staff', '1').strip() != '1' or
+                      (lower and el.tag in ('note','forward','harmony','direction') and el.find('staff') is None)):
+                    measure.remove(el)
+            kept |= '1' in staffs
+    if first.find('.//note') is None:
+        raise ValueError("第一谱表无可用内容，未生成单行谱。")
+    return ET.tostring(root, encoding='unicode'), dropped
 
 
 def _pulu_sheet_kind(kind: str) -> dict:
@@ -1548,6 +1594,7 @@ def _pulu_chord_musicxml(songobj: dict, title: str, transpose: int = 0,
     n_note = n_lyr = n_chord = 0
     n_carry = 0
     prev_chord = ''
+    used_chords = set()
     carry = []                                  # 上小节溢出、顺接本小节的歌词 (字, 占位)
     for si, s in enumerate(sorted(seg_beats)):
         # ① 收集本小节歌词事件（含上小节顺接过来的，一律从本小节第 0 单位起排）
@@ -1614,11 +1661,16 @@ def _pulu_chord_musicxml(songobj: dict, title: str, transpose: int = 0,
             step, alter, kind_name = pc
             n_chord += 1
             prev_chord = ch
+            used_chords.add(ch)
+            offset = f'<offset>{at}</offset>' if at else ''
             out.append('      <harmony>'
                        f'<root><root-step>{step}</root-step>' +
                        (f'<root-alter>{alter}</root-alter>' if alter else '') +
-                       f'</root><kind text="{_psv_esc(ch)}">{kind_name}</kind></harmony>')
+                       f'</root><kind>{kind_name}</kind>{offset}</harmony>')
 
+        # Anchor harmony to the measure start, including beats inside rests or long syllables.
+        for position in sorted(chords):
+            emit_harmony(position)
         # ③ 逐事件铺谱：休止只填补空隙，绝不覆盖歌词，也绝不丢字
         pos = 0
         for off, w, ln in events:
@@ -1629,12 +1681,10 @@ def _pulu_chord_musicxml(songobj: dict, title: str, transpose: int = 0,
                 n_carry += 1
                 continue
             if off > pos:
-                emit_harmony(pos)
                 run = off - pos
                 out.append(f'      <note><rest/><duration>{run}</duration>'
                            f'<type>{_dur_type(run)}</type></note>')
                 pos = off
-            emit_harmony(pos)
             ln = min(ln, u_meas - pos)
             out.append('      <note>'
                        '<pitch><step>B</step><octave>4</octave></pitch>'
@@ -1647,7 +1697,6 @@ def _pulu_chord_musicxml(songobj: dict, title: str, transpose: int = 0,
             n_note += 1
             pos += ln
         if pos < u_meas:
-            emit_harmony(pos)
             out.append(f'      <note><rest/><duration>{u_meas - pos}</duration>'
                        f'<type>{_dur_type(u_meas - pos)}</type></note>')
         out.append('    </measure>')
@@ -1666,7 +1715,7 @@ def _pulu_chord_musicxml(songobj: dict, title: str, transpose: int = 0,
     stat = {'measures': len(body), 'notes': n_note, 'lyrics': n_lyr,
             'chords': n_chord, 'bps': bps, 'bpm': round(bpm, 1),
             'fifths': fifths, 'capo': capo, 'carried': n_carry,
-            'key': key_name, 'transpose': transpose}
+            'key': key_name, 'transpose': transpose, 'used_chords': sorted(used_chords)}
     return xml, stat
 
 
@@ -1723,13 +1772,18 @@ def _pulu_chord_path(input_str: str, output_dir: str, custom: str = '', kind: st
             import chord_diagram as _cd
             diagrams = _cd.fetch_diagrams(page_url, _pulu_find_edge, _CdpWs,
                                           _PSV_MOBILE_UA, sheet_type=sheet_type)
+            if diagrams and not _cd.validate_table(diagrams, 4 if kind == 'ukulele' else 6):
+                print("[pulu] 指法图乐器、弦数或图形异常，已忽略")
+                diagrams = {}
             meta = diagrams.get('meta') or {}
             if diagrams.get('chords'):
+                meta['instrument'] = '尤克里里' if kind == 'ukulele' else '吉他'
                 print(f"[pulu] 官方指法图：{len(diagrams['chords'])} 个和弦 · "
                       f"{meta.get('instrument') or '-'} · {meta.get('key') or '?'} 调"
                       + (f" · 变调夹 {meta['capo']} 品" if meta.get('capo') else '')
                       + (f" · 原调 {meta['original']}" if meta.get('original') else ''))
         except Exception as e:
+            diagrams, meta = {}, {}
             print(f"[pulu] 指法图抓取失败（不影响出谱）：{str(e)[:100]}")
 
     # 三个直链分别对应 基础 / 原调 / 简化 三份和弦数据；默认取 basis（谱面完整度最高）
@@ -1796,16 +1850,16 @@ def _pulu_chord_path(input_str: str, output_dir: str, custom: str = '', kind: st
 
         attached = False
         # ③ 附件页：官方和弦指法表（吉他 6 弦 / 尤克里里 4 弦）—— 两档由此刻真正区分
-        if diagrams.get('chords'):
+        if diagrams.get('chords') and _cd.validate_table(
+                diagrams, 4 if kind == 'ukulele' else 6, st['used_chords']):
             try:
                 import chord_diagram as _cd
                 diag_pdf = os.path.join(tmpdir, 'chords.pdf')
                 if _cd.render_diagram_pdf(diagrams['chords'], custom or song, singer,
                                           meta, diag_pdf, _pulu_find_edge, _CdpWs):
-                    merged = os.path.join(tmpdir, 'merged.pdf')
+                    merged = os.path.join(output_dir, '.attachment.tmp')
                     if _cd.merge_pdf_front(out, diag_pdf, merged):
-                        import shutil as _sh
-                        _sh.copyfile(merged, out)
+                        os.replace(merged, out)
                         attached = True
                         print(f"[pulu] ✅ 已附加「全曲和弦指法（{meta.get('instrument') or ''}"
                               f"{'4' if kind == 'ukulele' else '6'} 弦）」"
@@ -1857,6 +1911,11 @@ def find_musescore() -> str:
     for c in cands:
         if c and os.path.isfile(_clean_win_path(c)):
             return _clean_win_path(c)
+    for base in _env_registry_musescore():
+        for folder in (Path(base), Path(base) / 'bin'):
+            for exe in exes:
+                if (folder / exe).is_file():
+                    return str(folder / exe)
     return ""
 
 
@@ -1964,7 +2023,8 @@ def mxl2pdf(ms: str, xml_path: str, pdf_path: str, timeout: int = 150) -> bool:
             if proc.poll() is None:
                 try:
                     proc.kill()
-                except Exception:
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
                     pass
         if exit_early:
             print(f"[排版] {tag} 下 MuseScore 提前退出且无产物，换下一档…")
@@ -3213,6 +3273,8 @@ def process_pulu(input_str: str, output_dir: str, custom: str = "",
             info = data.get('opern_info') or {}
             levels = info.get('opern_level_file') or {}
         else:
+            if sheet_kind != 'violin':
+                raise ValueError("缺少当前谱种所需的乐谱数据，未生成其他谱种。")
             # ③ 兜底出路：页面钢琴谱反解。
             # 数据层确实没有旋律，但**页面会用 SVG 现场合成钢琴大谱表** ——
             # 反解页面图元就能拿到有音高的谱面（《暁の車》实测 1113 符头）。
@@ -3253,6 +3315,8 @@ def process_pulu(input_str: str, output_dir: str, custom: str = "",
                 _url += ('&' if '?' in _url else '?') + f'sheetType={want_st}'
             raw = _pulu_page_musicxml(_url)
             if not raw:
+                if sheet_kind != 'violin':
+                    raise ValueError("无法取得当前谱种的原始数据，未生成其他谱种。")
                 print("[pulu] 页面未给出原始谱面数据 → 降级为自适应反解")
                 return _pulu_auto_pdf(_url, output_dir, custom or song, singer)
             print(f"[pulu] 原始谱面取回：{len(raw)} 字节（调号 / 升降号 / 时值完整）")
@@ -3262,6 +3326,12 @@ def process_pulu(input_str: str, output_dir: str, custom: str = "",
         if '<score-partwise' not in raw and '<score-timewise' not in raw:
             raise ValueError("下载到的内容不是 MusicXML（酷狗直链有时效，可能已过期，请重试）")
 
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(raw)
+        if root.tag != 'score-partwise' or root.find('part/measure/note') is None:
+            raise ValueError("当前谱种需要按声部分组的 MusicXML 数据。")
+        if sheet_kind == 'piano' and _staff_count(root) < 2:
+            raise ValueError("来源没有双谱表，无法生成钢琴大谱表。请改选小提琴单行。")
         # ── 数字简谱：由 jianpu_render 把五线谱数据翻译成 1-7 简谱 ──
         # 酷狗 _7_ 资源的数据层是五线谱（osmdScoreType="functional"，
         # work-title 直写 "Piano Function Score (Simplified)"，双谱表 G2+F4），
@@ -3282,7 +3352,7 @@ def process_pulu(input_str: str, output_dir: str, custom: str = "",
                   f"小节={st['measures']} 音符={st['notes']} 歌词={st['lyrics']} PDF汉字={cn}")
             if st['lyrics'] == 0:
                 print("[pulu] ⚠ 未提取到歌词（该谱可能本就没有对轴歌词）")
-            if cn == 0:
+            if cn == 0 and re.search(r"[一-鿿]", custom or song):
                 raise ValueError("自检未通过：简谱 PDF 中未检出任何中文（字体渲染失败）")
             print(f"排版草稿：{out}（{os.path.getsize(out)} 字节 · 酷狗 {level} · "
                   f"{cfg['label']}）")
@@ -3337,7 +3407,7 @@ def process_pulu(input_str: str, output_dir: str, custom: str = "",
             raise ValueError(f"自检未通过：元数据仍含 {n_brand_left} 处 Pulu 品牌字样（成品会印在首页右上角）")
         if n_lyric == 0:
             print("[pulu] ⚠ 未提取到歌词（酷狗侧该谱可能本就没有对轴歌词）")
-        if cn == 0:
+        if cn == 0 and re.search(r"[一-鿿]", x):
             raise ValueError("自检未通过：PDF 中未检出任何中文（中文字体渲染失败）")
         print(f"排版草稿：{out}（{os.path.getsize(out)} 字节 · 酷狗 {level} · {cfg['label']}）")
         return out
@@ -4145,7 +4215,7 @@ def env_doctor() -> dict:
 
     # ① Python 运行时（自己就在跑，必然可用；报告来源便于排障）
     here = os.path.dirname(os.path.abspath(__file__))
-    embedded = ('python_dist' in here.lower()) or ('python313' in sys.executable.lower())
+    embedded = Path(sys.executable).resolve().parent.name.lower() == 'python_dist'
     items.append(_env_item(
         'python', '曲谱处理运行时', 'ok',
         f'{"内置运行时" if embedded else "系统 Python"} · {os.path.basename(sys.executable)}'))
@@ -4158,7 +4228,7 @@ def env_doctor() -> dict:
     else:
         items.append(_env_item(
             'musescore', 'MuseScore 4', 'bad',
-            '未安装 —— 点右侧按钮，软件会自己下载并装好（无需你操作）',
+            '五线谱及和弦主谱需要 MuseScore。本地图片、PDF 和简谱可独立处理。',
             installable=True, fix_label='帮我装好'))
 
     # ③ MuseScore 的屏幕外渲染插件
@@ -4188,9 +4258,6 @@ def env_doctor() -> dict:
                     'qt_offscreen', 'MuseScore 屏幕外渲染', 'ok',
                     'MuseScore 4 官方版不带此组件（正常现象）—— 软件已自动适配，'
                     '排版时可能闪一下窗口，不影响出谱'))
-    else:
-        items.append(_env_item('qt_offscreen', 'MuseScore 屏幕外渲染', 'bad',
-                               '装好 MuseScore 后自动具备'))
 
     # ④ Microsoft Edge（弹唱谱页面反解需要）
     edge = _pulu_find_edge()
@@ -4198,7 +4265,7 @@ def env_doctor() -> dict:
         items.append(_env_item('edge', 'Microsoft Edge', 'ok', edge))
     else:
         items.append(_env_item('edge', 'Microsoft Edge', 'bad',
-                               '未找到 —— 酷狗「弹唱谱」自动转谱需要它（Windows 通常自带）',
+                               '简谱打印和指法表需要浏览器，本地图片与 PDF 不受影响。',
                                action='open_url', url=ENV_EDGE_DOWNLOAD))
 
     # ⑤ 虫虫钢琴渲染引擎（随安装包分发）

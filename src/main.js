@@ -52,11 +52,11 @@ let themeOn = true;
 // 软件侧按选定谱种自动定位对应资源，用户贴任意酷狗曲谱链接都能出想要的谱。
 const KIND_KEY = 'scorestudio.sheetkind';
 const KIND_META = {
-  violin:  { name: '小提琴单行', note: '取<b>五线谱（AI独奏谱）</b>资源，裁掉伴奏声部只留旋律 + 歌词。最适合小提琴、笛子等单声部乐器跟奏。' },
-  piano:   { name: '钢琴大谱表', note: '取<b>五线谱（AI独奏谱）</b>资源，保留右手 + 左手双谱表。这是酷狗侧质量最高的一档：调号、升降号、和弦、歌词、段落标记全部完整。' },
-  jianpu:  { name: '数字简谱', note: '取<b>级数谱（AI功能谱）</b>资源；取不到时退用独奏谱旋律翻译。输出<b>真正的数字简谱</b>：首调唱名 1-7、减时线、八度点、附点与 tie 合并，逐字歌词对轴。由本机内置渲染器绘制，不需要 MuseScore。' },
-  guitar:  { name: '吉他和弦谱', note: '取<b>弹唱谱</b>资源，排成标准 lead sheet：和弦记号 + 逐字歌词 + 节奏斜线；末页附<b>全曲和弦指法表（6 弦）</b>，指法图取自酷狗页面原始矢量图元（标准定弦 EADGBE）。酷狗该谱源无弦号/品格数据，故不出六线谱 TAB。调性跟随页面谱头（如「C 调 + 变调夹 2 品 · 原调 D」），谱面与指法表同一套调。' },
-  ukulele: { name: '尤克里里和弦谱', note: '与吉他<b>同一份和弦数据</b>，差异在末页指法表：本档附<b>4 弦尤克里里指法图</b>（标准定弦 GCEA），吉他档附 6 弦。两档产物因此真实区分，而不是换个文件名。' },
+  violin:  { name: '小提琴单行', note: '提取第一声部的上方谱表，保留旋律和歌词。使用 <b>MuseScore 4</b> 排版。跨谱表内容无法可靠分离时会提示。' },
+  piano:   { name: '钢琴大谱表', note: '保留双手谱表，使用 <b>MuseScore 4</b> 排版。来源只有单谱表时，请改选小提琴单行。' },
+  jianpu:  { name: '数字简谱', note: '将上方谱表翻译为首调数字简谱，使用 <b>Microsoft Edge</b> 打印。复杂多声部、转调和变拍请对照原谱复核。' },
+  guitar:  { name: '吉他和弦谱', note: '使用 <b>MuseScore 4</b> 排版和弦与歌词。指法表需要 Edge 和匹配的六弦图（EADGBE）。缺图或不匹配时保留主谱并提示。' },
+  ukulele: { name: '尤克里里和弦谱', note: '使用 <b>MuseScore 4</b> 排版和弦与歌词。指法表需要 Edge 和匹配的四弦图（GCEA）。缺图或不匹配时保留主谱并提示。' },
 };
 const KIND_ORDER = ['violin', 'piano', 'jianpu', 'guitar', 'ukulele'];
 function getSheetKind() {
@@ -670,12 +670,20 @@ $('dirBtn').onclick = async () => {
 
 // ============ 首次启动引导（选择曲谱目录，仅第一次） ============
 // 无 localStorage 记录 = 首次启动 → 弹出引导层强制选目录；选完存 localStorage，此后不再弹。
-(function initFirstRun() {
+const directoryReady = (async function initFirstRun() {
   const overlay = $('setupOverlay');
   if (!overlay) return;
   let hasDir = false;
   try { hasDir = !!localStorage.getItem(DIR_KEY); } catch (_) {}
-  if (hasDir) return; // 已配置过，直接进入
+  if (hasDir) {
+    if (!IS_TAURI) return;
+    const saved = dirBox.textContent;
+    const { invoke } = await import('@tauri-apps/api/core');
+    const available = await invoke('directory_available', { dir: saved }).catch(() => false);
+    if (available || saved !== dirBox.textContent) return;
+    statText.textContent = '上次的曲库目录已不可用，请重新选择';
+    dirBox.textContent = '';
+  }
 
   overlay.classList.remove('hidden');
   const setupDirBox = $('setupDirBox');
@@ -1647,8 +1655,13 @@ async function envCheck(showGuide) {
     list.innerHTML = items.length ? items.map(envRowHtml).join('')
       : `<div class="env-empty">检测未返回数据${envData.error ? '：' + esc(envData.error) : ''}</div>`;
   }
-  if (showGuide && (!items.length || !envData.ok)) renderEnvGuide();
-  if (showGuide && items.length) localStorage.setItem('ss_env_checked', '1');
+  if (showGuide && (!items.length || !envData.ok)) {
+    const issues = items.filter(i => i.status !== 'ok').map(i => i.id).sort().join(',');
+    if (!items.length || localStorage.getItem('ss_env_checked') !== issues) renderEnvGuide();
+    if (items.length) localStorage.setItem('ss_env_checked', issues);
+  } else if (envData.ok) {
+    localStorage.removeItem('ss_env_checked');
+  }
   return envData;
 }
 
@@ -1663,14 +1676,14 @@ function renderEnvGuide() {
   }
   const need = (envData.items || []).filter((i) => i.status !== 'ok');
   $('envGuideSub').textContent = need.length
-    ? `发现 ${need.length} 项需要处理。能自动修的当场修好；需要手动安装的，给你下载入口。`
+    ? `发现 ${need.length} 项需要检查。可以稍后在设置中处理。`
     : '一切正常，无需处理。';
   $('envGuideList').innerHTML = need.length ? need.map(envRowHtml).join('')
     : '<div class="env-empty">全部就绪 ✓</div>';
   const n = need.filter((i) => i.fixable || i.installable).length;
   $('envGuideHint').textContent = (need.length && !n)
     ? '这些项需要手动处理，详见「设置 → 运行环境」。'
-    : '点一次即可，其余交给软件完成（中途若出现系统提示，请点「是」）。';
+    : '安装组件时，Windows 可能会请求管理员权限。';
   $('envFixAll').style.display = n ? '' : 'none';
   $('envOverlay').classList.remove('hidden');
 }
@@ -1691,7 +1704,7 @@ if ($('envRecheck')) {
   $('envRecheck').onclick = async () => {
     statText.textContent = '正在检测环境…';
     const d = await envCheck(false);
-    if (d) statText.textContent = d.ok ? '环境检测：全部就绪' : `环境检测：${d.need} 项待处理`;
+    if (d) statText.textContent = d.ok ? '环境检测：全部就绪' : d.error || `环境检测：${d.need} 项待处理`;
   };
 }
 if ($('envLater')) $('envLater').onclick = () => $('envOverlay').classList.add('hidden');
@@ -1722,8 +1735,8 @@ document.addEventListener('click', async (ev) => {
 });
 
 // 首次启动静默自检：有问题才弹引导（结果记在本地，之后不再打扰）
-if (IS_TAURI && !localStorage.getItem('ss_env_checked')) {
+if (IS_TAURI) directoryReady.then(() => {
   const check = () => setTimeout(() => { envCheck(true).catch(() => {}); }, 1500);
   if ($('setupOverlay').classList.contains('hidden')) check();
   else $('setupConfirm').addEventListener('click', check, { once: true });
-}
+}).catch(() => { statText.textContent = '请重新选择曲库，并在设置中检查运行环境'; });
