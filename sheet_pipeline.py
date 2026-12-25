@@ -4216,9 +4216,21 @@ def env_doctor() -> dict:
     # ① Python 运行时（自己就在跑，必然可用；报告来源便于排障）
     here = os.path.dirname(os.path.abspath(__file__))
     embedded = Path(sys.executable).resolve().parent.name.lower() == 'python_dist'
-    items.append(_env_item(
-        'python', '曲谱处理运行时', 'ok',
-        f'{"内置运行时" if embedded else "系统 Python"} · {os.path.basename(sys.executable)}'))
+    runtime = '内置运行时' if embedded else '系统 Python'
+    try:
+        import fitz
+        import numpy
+        from PIL import Image
+        # Verify the native bindings can produce and reopen an in-memory page.
+        buf = io.BytesIO()
+        Image.fromarray(numpy.full((8, 8, 3), 255, dtype=numpy.uint8)).save(buf, 'PDF')
+        with fitz.open(stream=buf.getvalue(), filetype='pdf') as probe:
+            if len(probe) != 1 or not probe[0].get_pixmap().width:
+                raise ValueError('PDF 自检失败')
+        items.append(_env_item('python', '曲谱处理运行时', 'ok', f'{runtime} · 本地图片与 PDF 自检通过'))
+    except Exception as exc:
+        items.append(_env_item('python', '曲谱处理运行时', 'bad',
+                               f'{runtime} · 无法读写测试页（{type(exc).__name__}），请重新解压或安装运行库。'))
 
     # ② MuseScore（矢量排版引擎）
     ms = find_musescore()
@@ -4270,12 +4282,20 @@ def env_doctor() -> dict:
 
     # ⑤ 虫虫钢琴渲染引擎（随安装包分发）
     eng = _find_ccmz_engine()
-    if eng and _find_node() and (Path(eng).parent / 'node_modules/puppeteer-core/package.json').is_file():
-        items.append(_env_item('ccmz_engine', '网页辅助组件', 'ok', 'Node.js · 虫虫排版请使用 MuseScore 4'))
-    else:
+    engine = Path(eng).parent if eng else None
+    try:
+        if not engine or not (engine / 'ktvc8_fetch.mjs').is_file():
+            raise FileNotFoundError
+        node = engine / 'node.exe'
+        if not (engine / 'node_modules/puppeteer-core/package.json').is_file():
+            raise FileNotFoundError
+        subprocess.run([str(node), '-e', "require('puppeteer-core')"], cwd=engine,
+                       timeout=12, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        items.append(_env_item('ccmz_engine', '网页辅助组件', 'ok', '内置 Node.js 与网页依赖加载正常'))
+    except (OSError, subprocess.SubprocessError):
         items.append(_env_item('ccmz_engine', '网页辅助组件', 'bad',
-                               '网页辅助组件缺失，请重新解压或安装',
-                               fixable=True, fix_label='重新检测', action='none'))
+                               '内置 Node.js 或网页依赖不可用，请完整解压或重新安装。'))
 
     need = [i for i in items if i['status'] != 'ok']
     return {'ok': not need, 'need': len(need), 'items': items,

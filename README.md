@@ -44,9 +44,13 @@ Tauri 2 · Python 子进程管线 · 无边框窗口 · 本地优先
 
 谱种设置用于支持的酷狗来源。来源数据不足时，钢琴和简谱会停止导出。单声部双谱表按上方谱表提取旋律。指法表缺失、弦数不符或未覆盖主谱和弦时，只保留主谱并提示，和弦谱不包含 TAB。虫虫单行排版需要 MuseScore 4，本版未附第三方网页备用渲染工具及字体。
 
+简谱按小节读取调号、拍号和时值单位。遇到多声部会优先保留上方谱表中编号为 1 的有音高声部，其次使用第一个有音高的声部。弱起、连音、延音与装饰音仍请对照原谱。小节内变调变拍、无法准确表示的时值或过密小节会停止排版。
+
 ### II. 曲库 · 形制墙
 - **真实封面**：PyMuPDF 渲染 PDF 首页缩略图（按 `basename+size+mtime` 缓存）
-- **关键词搜索**：曲名 / 歌手 / 专辑任意组合即时过滤
+- **组合搜索**　按 Ctrl+F 聚焦搜索框，用空格组合曲名、歌手、专辑和子目录。按 Enter 将焦点移到第一项，再按 Enter 打开。
+- **排练置顶**　点击封面右上角的星标，常用谱会排到最前。切到「排练置顶」只看已标记的曲谱。
+- **最近打开**　按曲库目录在本机记录最近 50 个相对路径。清空记录不会删除文件。应用内成功改名或撤销会同步更新路径。外部改名或移动文件后请刷新并重新标记。
 - **点击开 PDF**：卡片点击直接调用系统默认程序打开
 
 ### III. 巡检 · 命名规范化
@@ -67,8 +71,8 @@ Tauri 2 · Python 子进程管线 · 无边框窗口 · 本地优先
 
 [下载 Windows x64 最新版](https://github.com/LinnnnYue/score-studio/releases/latest)。各包的大小和 SHA-256 见对应发行说明。
 
-- 安装版 `Score-Studio_0.3.16_x64-setup.exe` 支持开始菜单与卸载，安装时可能要求管理员权限。
-- 便携版 `Score-Studio-Portable_0.3.16_x64.zip` 请完整解压到新目录，再双击 `score-studio.exe`。请勿跨版本混用程序和脚本。
+- 安装版 `Score-Studio_0.3.17_x64-setup.exe` 支持开始菜单与卸载，安装时可能要求管理员权限。
+- 便携版 `Score-Studio-Portable_0.3.17_x64.zip` 请完整解压到新目录，再双击 `score-studio.exe`。请勿跨版本混用程序和脚本。
 - 两版均内置 Python 和 Node.js。桌面界面依赖 WebView2。首次启动请选择已有目录。曲库移动后请重新选择。
 - 本地整理可离线使用。部分来源需要 Edge 或 [MuseScore 4](https://musescore.org/zh-hans/download)。设置中可检查组件。自动安装需要官方校验值，校验失败时请手动安装。
 - 巡检改名前请备份。当前会话可撤销最近一批成功改名，恢复文件名及曲名、歌手、专辑字段。切换目录或退出后失效，撤销不会恢复文件的逐字节副本。
@@ -80,6 +84,8 @@ Tauri 2 · Python 子进程管线 · 无边框窗口 · 本地优先
 - 无法打开窗口时，检查 [WebView2 Runtime x64](https://developer.microsoft.com/microsoft-edge/webview2/)。
 - 处理运行时启动失败时，检查解压是否完整和 [Visual C++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。使用自定义 Python 时需要 Python 3.11+、PyMuPDF、Pillow 和 NumPy。
 - 缺少 MuseScore 或 Edge 不影响本地图片和 PDF 整理。简谱及和弦指法表打印需要 Edge 浏览器，单独的 WebView2 Runtime 无法代替它。
+
+在安装或解压目录中打开 PowerShell，执行 `.\score-studio.exe --diagnose | Out-String` 可在不启动界面时检查内置组件。报告列出缺少的文件、WebView2 版本和各项检查状态。顶层 `ok` 表示内置运行时与窗口基础组件可用，MuseScore 和 Edge 的状态另见 `checks`。诊断不会扫描个人曲库。
 
 ### 典型工作流
 1. **处理**：把微信文章 / 弹琴吧链接或本地曲谱图片拖进处理台 → 一键生成统一形制 PDF
@@ -115,7 +121,7 @@ npm run tauri -- build --bundles nsis
 py -3 -X utf8 make_portable.py
 ```
 
-安装 MuseScore 4 和 Edge 后，在 PowerShell 设置 `$env:SCORE_RENDER_TESTS='1'` 再运行 `npm test`，可用离线样本实际生成并检查五种 PDF。未设置时跳过两项真实排版测试。安装版构建完全结束后再生成便携包，避免带入安装器标记。用 7-Zip 将安装版解包至空目录，启动前运行 `py -3 tests/check_bundle.py <便携包路径> <安装版解包目录>` 核对程序和运行时。
+安装 MuseScore 4 和 Edge 后，在 PowerShell 设置 `$env:SCORE_RENDER_TESTS='1'` 再运行 `npm test`，可用离线样本实际生成并检查五种 PDF。未设置时跳过三项真实排版测试。安装版构建完全结束后再生成便携包，避免带入安装器标记。用 7-Zip 将安装版解包至空目录，启动前运行 `py -3 tests/check_bundle.py <便携包路径> <安装版解包目录>` 核对程序和运行时。再用 `py -3 tests/check_relocation.py <解压后的应用目录>` 分别验证安装版与便携版在受限 PATH 下能否用中文路径重复导出。
 
 打包脚本会检查运行环境并整理资源。安装包输出到 src-tauri/target/release/bundle/nsis，便携包输出到仓库根目录。已有 python_dist 或同名便携包时，先自行备份。参见[第三方组件说明](docs/THIRD_PARTY.md)。
 
