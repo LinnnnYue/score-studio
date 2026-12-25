@@ -144,12 +144,24 @@ fn real_python_path(c: &str, pre: &[&str]) -> Option<String> {
     None
 }
 
-/// 解析 sheet_pipeline.py 脚本路径：环境变量 > 内嵌 resource_dir/exe 同级 > 当前目录。
+fn script_override(key: &str) -> Option<String> {
+    let value = env::var(key).ok()?;
+    let path = std::path::Path::new(value.trim().trim_matches('"'));
+    (path.is_absolute() && path.is_file()).then(|| path.to_string_lossy().into_owned())
+}
+
+fn bundled_script(mut paths: Vec<std::path::PathBuf>, name: &str) -> String {
+    if cfg!(debug_assertions) {
+        paths.push(std::path::PathBuf::from(name));
+    }
+    paths.iter().find(|p| p.is_file()).or_else(|| paths.first())
+        .map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Ignore stale overrides after relocation. Never run a replacement from the launch folder.
 fn resolve_pipeline(app: &tauri::AppHandle) -> String {
-    if let Ok(p) = env::var("SCORE_PIPELINE") {
-        if !p.trim().is_empty() {
-            return p;
-        }
+    if let Some(p) = script_override("SCORE_PIPELINE") {
+        return p;
     }
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(res) = app.path().resource_dir() {
@@ -160,21 +172,13 @@ fn resolve_pipeline(app: &tauri::AppHandle) -> String {
             candidates.push(dir.join("sheet_pipeline.py"));
         }
     }
-    candidates.push(std::path::PathBuf::from("sheet_pipeline.py"));
-    for p in candidates {
-        if p.exists() {
-            return p.to_string_lossy().to_string();
-        }
-    }
-    "sheet_pipeline.py".to_string()
+    bundled_script(candidates, "sheet_pipeline.py")
 }
 
 /// 解析 library_ops.py 脚本路径（与 sheet_pipeline.py 同目录，或内嵌目录/exe 同级）。
 fn resolve_library_ops(app: &tauri::AppHandle) -> String {
-    if let Ok(p) = env::var("SCORE_LIBRARY_OPS") {
-        if !p.trim().is_empty() {
-            return p;
-        }
+    if let Some(p) = script_override("SCORE_LIBRARY_OPS") {
+        return p;
     }
     // 优先取 sheet_pipeline.py 同目录下的 library_ops.py
     let pipeline = resolve_pipeline(app);
@@ -193,13 +197,7 @@ fn resolve_library_ops(app: &tauri::AppHandle) -> String {
             candidates.push(dir.join("library_ops.py"));
         }
     }
-    candidates.push(std::path::PathBuf::from("library_ops.py"));
-    for p in candidates {
-        if p.exists() {
-            return p.to_string_lossy().to_string();
-        }
-    }
-    "library_ops.py".to_string()
+    bundled_script(candidates, "library_ops.py")
 }
 
 /// 子进程异常结果：code -1 = 启动失败，-2 = 执行超时（已强制终止）。
@@ -625,8 +623,13 @@ fn list_library(dir: String) -> Vec<String> {
 
 /// 用系统文件管理器打开指定路径。
 #[tauri::command]
-fn open_path(path: String) {
-    let _ = open::that(path);
+fn open_path(path: String) -> Result<(), String> {
+    let target = std::path::Path::new(&path);
+    let pdf = target.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    if !target.is_absolute() || !(target.is_dir() || (pdf && target.is_file())) {
+        return Err("文件或目录已移动，请刷新曲库或重新选择目录。".into());
+    }
+    open::that(target).map_err(|_| "系统无法打开该路径，请检查访问权限和默认 PDF 阅读器。".into())
 }
 
 /// 获取曲库元数据（轻量索引：含页数/大小/解析字段，不含缩略图 base64）。
@@ -893,7 +896,44 @@ fn startup_error(message: &str) {
     }
 }
 
+// Can also run before WebView2 is available. Do not read the user's library or write a report.
+fn diagnose_bundle(root: &std::path::Path) -> serde_json::Value {
+    let python = root.join("python_dist/python.exe");
+    let pipeline = root.join("sheet_pipeline.py");
+    let missing: Vec<_> = ["sheet_pipeline.py", "library_ops.py", "jianpu_render.py",
+        "chord_diagram.py", "python_dist/python.exe", "ccmz-engine/node.exe",
+        "ccmz-engine/ktvc8_fetch.mjs", "ccmz-engine/node_modules/puppeteer-core/package.json"]
+        .into_iter().filter(|file| !root.join(file).is_file()).collect();
+    let mut cmd = Command::new(python);
+    cmd.args(["-B", "-X", "utf8"]).arg(pipeline).arg("--env-doctor")
+        .current_dir(root).env_remove("SCORE_CCMZ_ENGINE").env_remove("SCORE_KTVC8_COOKIE");
+    hide_console(&mut cmd);
+    let report = run_child_timeout(&mut cmd, None).ok()
+        .filter(|(status, _, _)| status.success())
+        .and_then(|(_, out, _)| serde_json::from_str::<serde_json::Value>(out.lines().last()?).ok());
+    let mut checks = serde_json::Map::new();
+    if let Some(items) = report.as_ref().and_then(|v| v["items"].as_array()) {
+        for item in items {
+            if let Some(id) = item["id"].as_str() {
+                checks.insert(id.to_owned(), item["status"].clone());
+            }
+        }
+    }
+    let webview = tauri::webview_version().ok();
+    let ok = missing.is_empty() && webview.is_some()
+        && ["python", "ccmz_engine"].iter().all(|id| checks.get(*id).is_some_and(|s| s == "ok"));
+    serde_json::json!({"ok":ok,"version":env!("CARGO_PKG_VERSION"),"missing":missing,
+                       "webview2":webview,"checks":checks})
+}
+
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--diagnose")) {
+        let result = env::current_exe().ok()
+            .and_then(|exe| exe.parent().map(diagnose_bundle))
+            .unwrap_or_else(|| serde_json::json!({"ok":false}));
+        println!("{}", result);
+        std::process::exit(if result["ok"] == true { 0 } else { 1 });
+    }
     #[cfg(target_os = "windows")]
     if tauri::webview_version().is_err() {
         startup_error("无法启动界面。请安装或修复 Microsoft Edge WebView2 Runtime（x64），再重新打开曲谱工坊。\nhttps://developer.microsoft.com/microsoft-edge/webview2/");

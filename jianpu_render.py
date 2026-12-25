@@ -15,7 +15,7 @@
 · 时值：四分未修饰；二分右侧加一条横线；全音符右侧加三条；
         八分下加一横、十六分下加两横；附点写在数字右侧
 · 八度：高八度在数字上方加点，低八度在下方加点（几个八度几个点）
-· 休止符记 0；延音（tie）合并时值，避免同一音被重复唱出
+· 休止符记 0；延音线保留起止位置，不跨小节合并
 · 变音记号（# / b）写在数字左上
 · 歌词按音符对齐排在下方，段落标记（前奏/副歌A…）标在小节起始
 
@@ -102,29 +102,12 @@ def beats_to_jp(beats: float):
     if b <= 0:
         return (0, 0, 0)
 
-    if b >= 4 - _EPS:                                  # 全音符及以上
+    if b >= 2 and abs(b - round(b)) < _EPS:
         return (int(round(b)) - 1, 0, 0)
-    if abs(b - 3.0) < _EPS:                             # 附点二分
-        return (1, 0, 1)
-    if abs(b - 2.0) < _EPS:                             # 二分
-        return (1, 0, 0)
-    if abs(b - 1.5) < _EPS:                             # 附点四分
-        return (0, 0, 1)
-    if abs(b - 1.0) < _EPS:                             # 四分（裸数字）
-        return (0, 0, 0)
-    if abs(b - 0.75) < _EPS:                            # 附点八分
-        return (0, 1, 1)
-    if abs(b - 0.5) < _EPS:                             # 八分
-        return (0, 1, 0)
-    if abs(b - 0.375) < _EPS:                           # 附点十六分
-        return (0, 2, 1)
-    if abs(b - 0.25) < _EPS:                            # 十六分
-        return (0, 2, 0)
-    if abs(b - 0.1875) < _EPS:
-        return (0, 3, 1)
-    if abs(b - 0.125) < _EPS:                           # 三十二分
-        return (0, 3, 0)
-
+    for under in range(5):
+        for dots in (0, 1, 2):
+            if abs(b - (2 - 2 ** -dots) / (2 ** under)) < 0.00006:
+                return (0, under, dots)
     # 非常规时值：按最接近的、能用「右侧横线 + 减时线」表达的写法降级
     if b > 4:
         return (int(b) - 1, 0, 0)
@@ -191,191 +174,151 @@ def _split_measures(part_xml: str):
     return out
 
 
+def _duration_marks(value):
+    """Exact quarter-note units. Avoid silently rounding unsupported durations."""
+    if value <= 0 or value > 64:
+        raise ValueError('简谱时值超出可排版范围')
+    marks = beats_to_jp(value)
+    right, under, dots = marks
+    if abs((1 + right) * (2 - 2 ** -dots) / 2 ** under - value) > 0.0001:
+        raise ValueError('简谱遇到无法准确表示的时值，请使用五线谱核对。')
+    return marks
+
+
+def _timed_cells(note):
+    """Split unusual sustained durations without losing the second half of a tie."""
+    value = note['beats']
+    written = note.get('written', value)
+    try:
+        marks = _duration_marks(written)
+    except ValueError:
+        if note.get('tuplet') or value <= 0 or value > 64 or abs(value*16-round(value*16)) > 0.001:
+            raise
+        split = int(value) if value >= 1 else 2 ** (int((value * 16)).bit_length() - 1) / 16
+        if split <= 0 or split >= value:
+            raise
+        first = dict(note, beats=split, written=split, tie_start=not note['is_rest'])
+        second = dict(note, beats=value-split, written=value-split, lyric='', tie_stop=not note['is_rest'])
+        return _timed_cells(first) + _timed_cells(second)
+    return [dict(note, right=marks[0], under=marks[1], dots=marks[2])]
+
+
 def parse_musicxml(xml: str) -> dict:
-    """MusicXML → 简谱数据模型。
-
-    返回 {key_fifths, key_name, beats, beat_type, bpm, title, measures:[...]}
-    每个 measure = {number, rehearsal, notes:[...]}
-    每个 note = {deg, acc, oct, right, under, dots, is_rest, lyric, tie}
-    """
-    # Normalize whitespace and keep the first part, even when IDs use single quotes.
+    """Read the upper staff of the first part. All durations use quarter notes."""
     import xml.etree.ElementTree as ET
+    from fractions import Fraction
     root = ET.fromstring(xml)
-    first = root.find('part')
-    if first is not None:
-        body_xml = ET.tostring(first, encoding='unicode')
-    else:
-        body_xml = xml
-    # ── 全局属性（取第一个 attributes 块，转调情况极少且简谱只取主调）──
-    fifths = 0
-    m = re.search(r'<fifths>\s*(-?\d+)\s*</fifths>', xml)
-    if m:
-        fifths = int(m.group(1))
-    beats, beat_type = 4, 4
-    m = re.search(r'<beats>\s*(\d+)\s*</beats>\s*<beat-type>\s*(\d+)\s*</beat-type>', xml)
-    if m:
-        beats, beat_type = int(m.group(1)), int(m.group(2))
-    bpm = 0.0
-    m = re.search(r'<per-minute>\s*([\d.]+)\s*</per-minute>', xml)
-    if m:
-        try:
-            bpm = float(m.group(1))
-        except Exception:
-            bpm = 0.0
-    title = ''
-    m = re.search(r'<work-title>\s*([^<]*)\s*</work-title>', xml)
-    if m:
-        title = m.group(1).strip()
+    for element in root.iter():
+        element.tag = element.tag.split('}')[-1]
+    part = root.find('part')
+    if part is None:
+        part = root
+    title = root.findtext('work/work-title', '').strip()
+    bpm = float(part.findtext('.//per-minute', '0') or 0)
+    fifths, beats, unit, divisions = 0, 4, 4, 1
+    measures, bad = [], []
+    warnings = set()
+    previous = None
+    for index, measure in enumerate(part.findall('measure')):
+        number = measure.get('number') or str(index + 1)
+        cursor = Fraction()
+        voices = {}
+        for item in measure:
+            if item.tag == 'attributes':
+                if cursor and (item.find('key') is not None or item.find('time') is not None):
+                    raise ValueError(f'第 {number} 小节在小节内变调或变拍，请用五线谱核对。')
+                divisions = int(item.findtext('divisions', str(divisions)))
+                fifths = int(item.findtext('key/fifths', str(fifths)))
+                beats = int(item.findtext('time/beats', str(beats)))
+                unit = int(item.findtext('time/beat-type', str(unit)))
+                if min(divisions, unit, beats) <= 0 or fifths not in _FIFTHS_NAME:
+                    raise ValueError(f'第 {number} 小节调号、拍号或时值单位不支持')
+                continue
+            if item.tag in ('forward', 'backup'):
+                span = Fraction(item.findtext('duration', '0')) / divisions
+                cursor += span if item.tag == 'forward' else -span
+                if cursor < 0:
+                    raise ValueError(f'第 {number} 小节声部时间位置无效')
+                continue
+            if item.tag != 'note' or item.find('chord') is not None:
+                continue
+            if item.find('grace') is not None:
+                warnings.add('略过装饰音')
+                continue
+            actual = int(item.findtext('time-modification/actual-notes', '1'))
+            normal = int(item.findtext('time-modification/normal-notes', '1'))
+            if not 0 < actual <= 32 or not 0 < normal <= 32:
+                raise ValueError(f'第 {number} 小节连音比例无效')
+            duration = item.findtext('duration')
+            if duration is not None:
+                span = Fraction(duration) / divisions
+            elif item.find('rest') is not None and item.find('type') is None:
+                span = Fraction(4 * beats, unit)
+            else:
+                base = _TYPE_BEATS.get(item.findtext('type', 'quarter'))
+                if not base:
+                    raise ValueError(f'第 {number} 小节音符类型不支持')
+                span = Fraction(base) * (2 - Fraction(1, 2**len(item.findall('dot')))) * normal / actual
+            start = cursor
+            cursor += span
+            if item.findtext('staff', '1').strip() != '1':
+                continue
+            voice = item.findtext('voice', '1').strip()
+            rest = item.find('rest') is not None
+            if rest:
+                pitch = (0, '', 0)
+            else:
+                step = item.findtext('pitch/step', '').strip()
+                alter = float(item.findtext('pitch/alter', '0'))
+                if step not in _SEMI or not alter.is_integer():
+                    raise ValueError(f'第 {number} 小节含非标准音高，请使用五线谱。')
+                pitch = pitch_to_degree(step, alter, int(item.findtext('pitch/octave')), fifths)
+            ties = {t.get('type') for t in item.findall('tie') + item.findall('notations/tied')}
+            lyric = ''.join(t.text or '' for t in item.findall('lyric[1]/text'))
+            note = dict(deg=pitch[0], acc=pitch[1], oct=pitch[2], is_rest=rest,
+                        beats=float(span), written=float(span * actual / normal),
+                        tuplet=actual if actual != normal else 0,
+                        tie_start=bool(ties & {'start','continue'}), tie_stop=bool(ties & {'stop','continue'}),
+                        lyric=strip_lyric_prefix(lyric))
+            voices.setdefault(voice, []).append((start, span, note))
 
-    # divisions：把 duration 换算成拍数用
-    divisions = 1
-    m = re.search(r'<divisions>\s*(\d+)\s*</divisions>', xml)
-    if m:
-        divisions = max(1, int(m.group(1)))
-    quarter_div = divisions * 4.0 / float(beat_type) if beat_type else float(divisions)
-
-    body = body_xml
-    measures_raw = _measure_blocks(body) or _split_measures(body)
-
-    measures = []
-    for num, inner in measures_raw:
-        change = re.search(r'<divisions>\s*(\d+)\s*</divisions>', inner)
-        if change:
-            quarter_div = max(1, int(change.group(1))) * 4.0 / beat_type
-        rehearsal = ''
-        rm = re.search(r'<rehearsal[^>]*>([^<]*)</rehearsal>', inner)
-        if rm:
-            rehearsal = rm.group(1).strip()
-
+        if len(voices) > 1:
+            warnings.add('同谱表多声部仅保留主声部')
+        pitched = [v for v, entries in voices.items() if any(not n['is_rest'] for _, _, n in entries)]
+        choices = pitched or list(voices)
+        voice = '1' if '1' in choices else next(iter(choices), None)
+        expected = Fraction(4 * beats, unit)
+        end = Fraction()
         notes = []
-        for nm in re.finditer(r'<note[ >/](?:(?!</note>).)*?</note>', inner, re.S):
-            blk = nm.group(0)
-
-            is_rest = '<rest' in blk
-            # 和弦音（<chord/>）在同一拍叠置，简谱主旋律只保留第一个
-            if re.search(r'<chord\b', blk) or re.search(r'<staff>\s*(?!1\s*</staff>)\d+', blk):
-                continue
-
-            # 时值：用 duration（权威值，**已含附点**），无则按 <type> 推算
-            dur_beats = 0.0
-            dm = re.search(r'<duration>\s*([\d.]+)\s*</duration>', blk)
-            if dm:
-                try:
-                    dur_beats = float(dm.group(1)) / quarter_div
-                except Exception:
-                    dur_beats = 0.0
-            if dur_beats <= 0:
-                tm = re.search(r'<type>\s*([^<]+?)\s*</type>', blk)
-                dur_beats = _TYPE_BEATS.get(tm.group(1) if tm else 'quarter', 1.0)
-                # 仅在此兜底分支才按 <dot> 补时值：duration 已含附点，再乘会让附点音符翻倍
-                for _ in range(len(re.findall(r'<dot\s*/?>', blk))):
-                    dur_beats *= 1.5
-
-            right, under, dot_mark = beats_to_jp(dur_beats)
-
-            lyric = ''
-            lm = re.search(r'<lyric[^>]*>.*?<text>\s*([^<]*)\s*</text>.*?</lyric>', blk, re.S)
-            if lm:
-                lyric = strip_lyric_prefix(lm.group(1))
-
-            # tie 必须记成**两个独立布尔**：链中继音符同时带 start+stop
-            # （本谱 108 个 tie 事件里有 14 个是中继）。若只存单一状态，
-            # 中继会被记成 start 而让父链在此断掉，导致同一音重复记谱。
-            t_start = bool(re.search(r'<tie\s+type="start"', blk)
-                           or re.search(r'<tied\s+type="start"', blk))
-            t_stop = bool(re.search(r'<tie\s+type="stop"', blk)
-                          or re.search(r'<tied\s+type="stop"', blk))
-
-            if is_rest:
-                notes.append({'deg': 0, 'acc': '', 'oct': 0,
-                              'right': right, 'under': under, 'dots': dot_mark,
-                              'is_rest': True, 'lyric': lyric,
-                              'tie_start': False, 'tie_stop': False,
-                              'beats': round(dur_beats, 4)})
-                continue
-
-            sm = re.search(r'<step>\s*([A-Ga-g])\s*</step>', blk)
-            om = re.search(r'<octave>\s*(\d+)\s*</octave>', blk)
-            am = re.search(r'<alter>\s*(-?[\d.]+)\s*</alter>', blk)
-            if not sm or not om:
-                continue
-            deg, acc, oct_shift = pitch_to_degree(
-                sm.group(1), float(am.group(1)) if am else 0.0,
-                int(om.group(1)), fifths)
-            notes.append({'deg': deg, 'acc': acc, 'oct': oct_shift,
-                          'right': right, 'under': under, 'dots': dot_mark,
-                          'is_rest': False, 'lyric': lyric,
-                          'tie_start': t_start, 'tie_stop': t_stop,
-                          'beats': round(dur_beats, 4)})
-
-        measures.append({'number': num, 'rehearsal': rehearsal, 'notes': notes})
-
-    # ── 合并延音：**只在同小节内**做 ──
-    #   踩坑记录：曾把合并提升到跨小节全局，结果每个小节时值被破坏
-    #   （链头所在小节吞掉后续小节的音符，后续小节变成 1 拍甚至空白）。
-    #   简谱中跨小节的长音本就在小节线两侧分别书写，故不合并。
-    for m in measures:
-        notes = m['notes']
-
-        def _same_pitch(a, b):
-            return (a.get('deg') == b.get('deg')
-                    and a.get('acc') == b.get('acc')
-                    and a.get('oct') == b.get('oct')
-                    and not a.get('is_rest') and not b.get('is_rest'))
-
-        merged = []
-        i = 0
-        while i < len(notes):
-            n = notes[i]
-            if n.get('tie_start'):
-                total = n['beats']
-                j = i + 1
-                while j < len(notes):
-                    nxt = notes[j]
-                    if nxt.get('tie_stop') and _same_pitch(n, nxt):
-                        total += nxt['beats']
-                        j += 1
-                        if nxt.get('tie_start'):
-                            continue          # 链中继：继续吞
-                        break                 # 链尾
-                    break                     # 不同音高或有间隔 → 本条链在此截止
-                nm2 = dict(n)
-                nm2['beats'] = round(total, 4)
-                nm2['right'], nm2['under'], nm2['dots'] = beats_to_jp(total)
-                nm2['tie_start'] = False
-                nm2['tie_stop'] = False
-                merged.append(nm2)
-                i = j
-                continue
-            if n.get('tie_stop'):
-                n = dict(n)
-                n['tie_stop'] = False
-            merged.append(n)
-            i += 1
-        m['notes'] = merged
-
-    # ── 时值自检：每小节总拍数应等于拍号的 beats ──
-    #   任何缺失都意味着音符被吞掉，必须暴露出来而不是静默出谱。
-    expect = float(beats)
-    bad = []
-    for m in measures:
-        tot = sum(float(n.get('beats') or 0) for n in m['notes'])
-        if abs(tot - expect) > 0.26:      # 容忍浮点与末音不完整记谱
-            bad.append((m['number'], round(tot, 2), len(m['notes'])))
+        for start, span, note in voices.get(voice, []):
+            if start < end:
+                raise ValueError(f'第 {number} 小节同一声部发生重叠，请用五线谱核对。')
+            if start > end:
+                notes.extend(_timed_cells(dict(is_rest=True, beats=float(start-end), lyric='')))
+            notes.extend(_timed_cells(note))
+            end = start + span
+        if not notes:
+            raise ValueError(f'第 {number} 小节没有可排版的上方谱表，请核对来源。')
+        if end != expected and not (end < expected and (index == 0 or measure.get('implicit') == 'yes')):
+            bad.append((number, float(end), len(notes)))
+        changes = []
+        if previous:
+            if previous[0] != fifths:
+                changes.append('1=' + fifths_to_key_name(fifths))
+            if previous[1:] != (beats, unit):
+                changes.append(f'{beats}/{unit}')
+        previous = (fifths, beats, unit)
+        measures.append(dict(number=number, notes=notes, fifths=fifths, beats=beats, beat_type=unit,
+                             change=' · '.join(changes), expected=float(expected), voice=voice,
+                             rehearsal=measure.findtext('.//rehearsal', '').strip()))
+    first = measures[0] if measures else dict(fifths=0, beats=4, beat_type=4)
     if bad:
-        print(f"[jianpu] ⚠ 时值异常小节 {len(bad)}/{len(measures)}（应为 {expect:g} 拍）："
-              f"{bad[:6]}")
-
-    return {
-        'beat_anomalies': bad,
-        'key_fifths': fifths,
-        'key_name': fifths_to_key_name(fifths),
-        'beats': beats,
-        'beat_type': beat_type,
-        'bpm': bpm,
-        'title': title,
-        'measures': measures,
-    }
+        warnings.add('请复核小节时值 ' + '、'.join(n for n, _, _ in bad[:6]))
+    if warnings:
+        print('[warning] notation_review · ' + ' · '.join(sorted(warnings)))
+    return dict(beat_anomalies=bad, key_fifths=first['fifths'], key_name=fifths_to_key_name(first['fifths']),
+                beats=first['beats'], beat_type=first['beat_type'], bpm=bpm, title=title,
+                measures=measures, warnings=sorted(warnings))
 
 
 # ---------------------------------------------------------------------------
@@ -443,6 +386,13 @@ body {
 /* 附点 */
 .dotr { font-size: 13px; margin-left: 1px; font-weight: 700; }
 
+.cell .tie-out, .cell .tie-in { position:absolute; top:-1px; height:8px; width:50%; border-top:1px solid; }
+.tie-out { left:50%; border-radius:100% 0 0 0; }
+.tie-in { right:50%; border-radius:0 100% 0 0; }
+.cell .tuplet { position:absolute; top:-11px; font-size:9px; }
+.sys { padding-top:8px; }
+.cell .lyr { height:auto; min-height:14px; white-space:normal; overflow-wrap:anywhere; max-width:100%; text-align:center; }
+.cell .mid { height:32px; }
 .ft { text-align: center; font-size: 9px; color: #888; margin-top: 10px; }
 """
 
@@ -473,7 +423,14 @@ def _note_html(n: dict) -> str:
         under_html = ('<span class="under">' +
                       ''.join('<u></u>' for _ in range(under_n)) + '</span>')
 
-    dot_html = '<span class="dotr">.</span>' if n.get('dots') else ''
+    dot_html = '<span class="dotr">.</span>' * int(n.get('dots', 0))
+    marks = ''
+    if n.get('tie_start'):
+        marks += '<i class="tie-out"></i>'
+    if n.get('tie_stop'):
+        marks += '<i class="tie-in"></i>'
+    if n.get('tuplet'):
+        marks += f'<small class="tuplet">{int(n["tuplet"])}</small>'
 
     acc_html = f'<span class="acc">{_esc(acc)}</span>' if acc else ''
 
@@ -483,7 +440,7 @@ def _note_html(n: dict) -> str:
     grow = max(0.45, beats ** 0.5)
 
     return (f'<div class="cell" style="flex:{grow:.2f} 1 0;">'
-            f'<div class="dots-up">{dots_up}</div>'
+            f'{marks}<div class="dots-up">{dots_up}</div>'
             f'<div class="mid"><span class="num">{acc_html}{body}'
             f'{dot_html}{under_html}{right_html}</span></div>'
             f'<div class="dots-dn">{dots_dn}</div>'
@@ -509,9 +466,23 @@ def build_html(doc: dict, title: str = '', subtitle: str = '',
     head.append('</div>')
 
     systems = []
-    for si in range(0, len(mlist), measures_per_system):
-        chunk = mlist[si:si + measures_per_system]
-        seg = next((m.get('rehearsal') for m in chunk if m.get('rehearsal')), '')
+    rows, chunk, widest = [], [], 0
+    for m in mlist:
+        # A4 has about 703 CSS pixels inside the margins. Keep room for measure numbers.
+        width = sum(19 + 13*n.get('right', 0) + 5*bool(n.get('acc')) + 4*n.get('dots', 0)
+                    for n in m['notes'])
+        if width > 650:
+            raise ValueError(f"第 {m['number']} 小节过密，无法在一行内清晰显示，请改用五线谱。")
+        if chunk and (m.get('change') or m.get('rehearsal') or len(chunk) >= measures_per_system
+                      or (len(chunk)+1)*(max(widest, width)+44) > 695):
+            rows.append(chunk)
+            chunk, widest = [], 0
+        chunk.append(m)
+        widest = max(widest, width)
+    if chunk:
+        rows.append(chunk)
+    for chunk in rows:
+        seg = ' · '.join(filter(None, [chunk[0].get('rehearsal'), chunk[0].get('change')]))
         head_html = f'<div class="seg">{_esc(seg)}</div>' if seg else ''
         # 一行 = 一个 .bar，内含多个（小节号 + 小节内容），各小节平分行宽
         inner = []

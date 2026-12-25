@@ -26,7 +26,7 @@
       <div class="nav-item" data-view="library"><span class="ic">♪</span> 曲库</div>
       <div class="nav-item" data-view="inspect"><span class="ic">❖</span> 巡检</div>
       <div class="nav-item" data-view="settings"><span class="ic">⚙</span> 设置</div>
-      <div class="foot">古典 · 巴洛克<br/>曲谱工坊 v0.3.16<br/><span style="color:var(--gold)">锚点：无边框高级感</span></div>
+      <div class="foot">古典 · 巴洛克<br/>曲谱工坊 v0.3.17<br/><span style="color:var(--gold)">锚点：无边框高级感</span></div>
     </div>
 
     <!-- 主区 -->
@@ -109,11 +109,19 @@
             <div class="lib-toolbar">
               <div>
                 <div class="hero-h">已皈依的形制</div>
-                <div class="hero-p">统一 2009px 宽 · 300DPI · 白底 PDF，归档于此。</div>
+                <div class="hero-p">星标置顶常用谱，按空格组合搜索。</div>
               </div>
               <div class="lib-search-wrap">
-                <input class="input lib-search" id="libSearch" placeholder="搜索 曲名 / 歌手 / 专辑…" />
+                <input class="input lib-search" id="libSearch" type="search" aria-label="搜索曲谱" placeholder="搜索曲名、歌手、专辑或目录" />
               </div>
+            </div>
+            <div class="lib-views" role="group" aria-label="曲库筛选">
+              <button type="button" data-library="all" aria-pressed="true">全部曲谱</button>
+              <button type="button" data-library="pinned" aria-pressed="false">排练置顶</button>
+              <button type="button" data-library="recent" aria-pressed="false">最近打开</button>
+              <span id="libCount" aria-live="polite"></span>
+              <button type="button" id="libForget" hidden>清空最近</button>
+              <button type="button" id="libRefresh">刷新</button>
             </div>
             <div class="grid" id="libGrid"></div>
           </div>

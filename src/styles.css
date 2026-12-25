@@ -345,7 +345,7 @@ body.tauri .win, body.appmode .win {
 
 /* ===== 曲库：吸顶工具栏 + 搜索 + 筛选 chips ===== */
 .lib-toolbar {
-  position: sticky; top: 0; z-index: 3;
+  flex: none;
   background: var(--ink);
   padding: 4px 0 14px;
   display: flex; align-items: flex-end; justify-content: space-between; gap: 20px;
@@ -390,7 +390,7 @@ body.tauri .win, body.appmode .win {
 }
 .lib-artist:hover { background: rgba(255,255,255,.04); color: var(--ivory); }
 .lib-artist.active { background: rgba(201,169,97,.14); color: var(--ivory); }
-.lib-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: auto; }
+.lib-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 
 .chips {
   display: flex; flex-wrap: wrap; gap: 8px;
@@ -557,3 +557,43 @@ body.tauri .win, body.appmode .win {
 .env-act .btn-ghost { font-size: 11px; padding: 4px 10px; }
 .env-empty { font-family: var(--sans); font-size: 11px; color: var(--muted); padding: 8px 2px; }
 .env-hint { font-family: var(--sans); font-size: 11px; color: var(--muted); margin-top: 8px; line-height: 1.6; }
+
+/* 曲库沿用金色细边与封面比例 */
+.lib-views {
+  display: flex; align-items: center; flex: none; gap: 6px; margin-bottom: 14px;
+  padding-bottom: 9px; border-bottom: 1px solid var(--line); flex-wrap: wrap;
+}
+.lib-views button, .lib-pin {
+  font: inherit; color: var(--muted); background: transparent; border: 1px solid transparent;
+  border-radius: 8px; cursor: pointer; padding: 6px 10px; font-size: 12px;
+}
+.lib-views button:hover, .lib-views button[aria-pressed="true"] {
+  color: var(--gold); border-color: rgba(201,169,97,.33); background: rgba(201,169,97,.09);
+}
+#libCount { margin-left: auto; color: var(--muted); font-size: 11px; }
+#libGrid {
+  flex: 1; min-height: 0; overflow-y: auto; align-content: start; grid-auto-rows: max-content;
+  padding: 5px 6px 12px 2px; scrollbar-gutter: stable;
+}
+.lib-toolbar .hero-p { margin: 0; font-size: 12px; }
+.lib-toolbar { align-items: center; }
+#libGrid .card { scroll-margin-top: 6px; }
+.lib-pin {
+  position: absolute; top: 8px; right: 8px; z-index: 1; display: grid; place-items: center;
+  width: 30px; height: 30px; padding: 0; border-radius: 50%; font-size: 18px;
+  color: var(--ivory); background: rgba(22,19,14,.84); border-color: rgba(201,169,97,.38);
+}
+.lib-pin[aria-pressed="true"], .lib-pin:hover { color: var(--gold); border-color: var(--gold); }
+.card .lib-folder { color: var(--muted); margin-top: 4px; font-size: 10px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+.lib-open { position: absolute; inset: 0; width: 100%; border: 0; background: transparent; cursor: pointer; }
+.lib-open:focus-visible { outline: 2px solid var(--gold); outline-offset: -3px; border-radius: 14px; }
+.lib-pin:focus-visible, .lib-views button:focus-visible { outline: 1px solid var(--gold); }
+#libGrid .hero-p { grid-column: 1 / -1; }
+.lib-search-wrap { width: min(320px, 49%); }
+
+@media (max-height: 620px) {
+  #libGrid { grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 13px; }
+  .lib-toolbar { padding-bottom: 9px; }
+  .lib-views { margin-bottom: 9px; }
+}

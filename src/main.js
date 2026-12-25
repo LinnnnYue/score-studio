@@ -657,6 +657,8 @@ $('dirBtn').onclick = async () => {
   saveDir();
   if (inspDir !== dirBox.textContent) invalidateInspection();
   libraryRequest++;
+  libraryView = 'all';
+  $('libSearch').value = '';
   libItems = [];
   thumbQueue.clear();
   THUMB_CACHE.clear();
@@ -937,6 +939,7 @@ async function callRenameItems(dir, pairs) {
   }
   const parsed = safeParse(res);
   if (!Array.isArray(parsed?.results)) throw new Error(parsed?.error || '未收到改名结果，请重新扫描');
+  remapLibraryEntries(dir, parsed.results);
   return parsed;
 }
 
@@ -990,7 +993,7 @@ async function callAlbumTagBatch(items) {
 async function openOutputDir() {
   if (IS_TAURI) {
     const { invoke } = await import('@tauri-apps/api/core');
-    try { await invoke('open_path', { path: dirBox.textContent }); } catch (_) {}
+    try { await invoke('open_path', { path: dirBox.textContent }); } catch (e) { statText.textContent = String(e); }
   } else {
     statText.textContent = '本地模式请用文件管理器打开：' + dirBox.textContent;
   }
@@ -1086,6 +1089,9 @@ $('runBtn').onclick = async () => {
           }
         }
       }
+      if (res?.ok && res.log?.includes('[warning] notation_review')) {
+        st.textContent = '已完成 · 请核对简谱';
+      }
       if (res?.ok && res.log?.includes('[warning] missing_chord_diagram')) {
         st.textContent = '已完成 · 缺指法表';
         logBox.textContent += '⚠ 本份仅含谱面，请核对指法。\n';
@@ -1120,13 +1126,79 @@ function fullPath(rel) {
   return d + sep + rel.replace(/\//g, sep);
 }
 
+let libraryView = 'all';
+const libraryMemory = new Map();
+
+function libraryState(dir) {
+  const key = 'scorestudio.library.v1.' + dir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  if (!libraryMemory.has(key)) {
+    let stored;
+    try { stored = JSON.parse(localStorage.getItem(key)); } catch (_) {}
+    const paths = value => Array.isArray(value) ? [...new Set(value.filter(x => typeof x === 'string'))] : [];
+    libraryMemory.set(key, { key, pinned: paths(stored?.pinned), recent: paths(stored?.recent).slice(0, 50) });
+  }
+  return libraryMemory.get(key);
+}
+
+function saveLibraryState(state) {
+  try {
+    localStorage.setItem(state.key, JSON.stringify({ pinned: state.pinned, recent: state.recent }));
+  } catch (_) {
+    statText.textContent = '无法写入本地设置，本次标记仅在当前窗口有效';
+  }
+}
+
+function remapLibraryEntries(dir, results) {
+  const state = libraryState(dir);
+  const changes = new Map(results.filter(r => r.ok && r.new).map(r => [r.old, r.new]));
+  if (!changes.size) return;
+  for (const list of ['pinned', 'recent']) {
+    state[list] = [...new Set(state[list].map(rel => changes.get(rel) || rel))];
+  }
+  saveLibraryState(state);
+}
+
+function visibleScores(items, state, view, query) {
+  const normalize = s => String(s || '').normalize('NFKC').toLowerCase().replace(/\\/g, '/');
+  const words = normalize(query).trim().split(/\s+/).filter(Boolean);
+  const matches = items.filter(it => {
+    if (!words.length) return true;
+    const text = normalize([it.title, it.artist, it.album, it.name, it.rel].join(' '));
+    return words.every(word => text.includes(word));
+  });
+  const byPath = new Map(matches.map(it => [it.rel || it.name, it]));
+  const sorted = (view === 'recent' ? state.recent : state.pinned)
+    .map(rel => byPath.get(rel)).filter(Boolean);
+  if (view !== 'all') return sorted;
+  const pinned = new Set(sorted);
+  return [...sorted, ...matches.filter(it => !pinned.has(it))];
+}
+
+function togglePinned(rel) {
+  const state = libraryState(dirBox.textContent);
+  state.pinned = state.pinned.includes(rel) ? state.pinned.filter(x => x !== rel) : [rel, ...state.pinned];
+  saveLibraryState(state);
+  filterLibrary();
+  const target = [...$('libGrid').children].find(el => el.dataset.name === rel);
+  (target?.querySelector('.lib-pin') || $('libSearch')).focus({ preventScroll: true });
+}
+
 async function openPdf(rel) {
+  const dir = dirBox.textContent;
   const p = fullPath(rel);
-  if (IS_TAURI) {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('open_path', { path: p });
-  } else {
-    window.open('/api/file?path=' + encodeURIComponent(p), '_blank');
+  try {
+    if (IS_TAURI) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('open_path', { path: p });
+    } else if (!window.open('/api/file?path=' + encodeURIComponent(p), '_blank')) {
+      throw new Error('请允许浏览器打开新窗口');
+    }
+    const state = libraryState(dir);
+    state.recent = [rel, ...state.recent.filter(x => x !== rel)].slice(0, 50);
+    saveLibraryState(state);
+    if (dir === dirBox.textContent && libraryView === 'recent') filterLibrary();
+  } catch (e) {
+    if (dir === dirBox.textContent) statText.textContent = '打开失败 · ' + String(e);
   }
 }
 
@@ -1205,8 +1277,14 @@ async function flushThumbs() {
 
 function renderLibrary(items) {
   const lib = $('libGrid');
+  thumbObserver?.disconnect();
+  thumbQueue.clear();
+  const pinned = new Set(libraryState(dirBox.textContent).pinned);
   if (!items.length) {
-    lib.innerHTML = '<div class="hero-p">没有匹配的曲谱。</div>';
+    const hint = $('libSearch').value.trim() ? '没有匹配的曲谱，试试更短的关键词。'
+      : libraryView === 'pinned' ? '点击封面右上角的星标，将曲谱置顶。'
+      : libraryView === 'recent' ? '这里会列出本曲库最近打开的 50 份曲谱。' : '当前曲库没有可显示的 PDF。';
+    lib.innerHTML = '<div class="hero-p">' + hint + '</div>';
     return;
   }
   lib.innerHTML = '';
@@ -1217,6 +1295,9 @@ function renderLibrary(items) {
     c.className = 'card';
     c.title = rel;
     c.dataset.name = rel;
+    const star = pinned.has(rel);
+    const folder = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
+    const pinLabel = star ? '取消置顶' : '排练置顶';
     // 占位封面（真实缩略图由懒加载填充）
     const cover = '<div class="cover">谱</div>';
     const themeChip = it.album ? `<span class="theme-chip">${esc(it.album)}</span>` : '';
@@ -1226,31 +1307,62 @@ function renderLibrary(items) {
       <div class="cap">
         <div class="n">${esc(it.title || it.name.replace(/\.pdf$/i, ''))}</div>
         <div class="a">${esc(it.artist) || '作者待确认'} ${themeChip}</div>
+        ${folder ? '<div class="lib-folder">' + esc(folder) + '</div>' : ''}
         ${meta}
-      </div>`;
-    c.tabIndex = 0;
-    c.setAttribute('role', 'button');
-    c.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); c.click(); }
-    });
-    c.addEventListener('click', () => openPdf(rel));
+      </div>
+      <button type="button" class="lib-open" aria-label="打开 ${esc(rel)}"></button>
+      <button type="button" class="lib-pin" aria-pressed="${star}" aria-label="${pinLabel} ${esc(rel)}"
+        title="${pinLabel}">${star ? '★' : '☆'}</button>`;
+    c.querySelector('.lib-open').onclick = () => openPdf(rel);
+    c.querySelector('.lib-pin').onclick = () => togglePinned(rel);
     lib.appendChild(c);
     obs.observe(c.querySelector('.cover-wrap'));
   });
 }
 
 function filterLibrary() {
-  const q = $('libSearch').value.trim().toLowerCase();
-  const filtered = libItems.filter((it) => {
-    return !q || [it.title, it.artist, it.album, it.name.replace(/\.pdf$/i, '')]
-      .some((s) => s && s.toLowerCase().includes(q));
+  const state = libraryState(dirBox.textContent);
+  const items = visibleScores(libItems, state, libraryView, $('libSearch').value);
+  $('libCount').textContent = items.length + ' / ' + libItems.length + ' 份';
+  $('libForget').hidden = libraryView !== 'recent' || !state.recent.length;
+  document.querySelectorAll('[data-library]').forEach(btn => {
+    btn.setAttribute('aria-pressed', String(libraryView === btn.dataset.library));
   });
-  renderLibrary(filtered);
+  renderLibrary(items);
 }
+
+document.querySelectorAll('[data-library]').forEach(btn => {
+  btn.onclick = () => {
+    libraryView = btn.dataset.library;
+    filterLibrary();
+    $('libGrid').scrollTop = 0;
+  };
+});
+$('libForget').onclick = () => {
+  if (!confirm('清空本曲库的最近打开记录？PDF 和置顶标记会保留。')) return;
+  const state = libraryState(dirBox.textContent);
+  state.recent = [];
+  saveLibraryState(state);
+  filterLibrary();
+};
+$('libRefresh').onclick = () => loadLibrary();
+$('libSearch').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.isComposing) $('libGrid').querySelector('.lib-open')?.focus();
+});
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && !$('view-library').classList.contains('hidden')) {
+    e.preventDefault();
+    $('libSearch').focus();
+    $('libSearch').select();
+  }
+});
 
 async function loadLibrary() {
   const id = ++libraryRequest;
+  const previous = new Map(libItems.map(it => [it.rel || it.name, it.key]));
   libItems = [];
+  $('libCount').textContent = '';
+  $('libForget').hidden = true;
   thumbQueue.clear();
   const lib = $('libGrid');
   lib.innerHTML = '<div class="hero-p">读取中…</div>';
@@ -1259,12 +1371,17 @@ async function loadLibrary() {
     const raw = await callLibraryMeta(dir);
     if (id !== libraryRequest || dir !== dirBox.textContent) return;
     libItems = raw.items;
+    const fresh = new Map(libItems.map(it => [it.rel || it.name, it.key]));
+    for (const rel of THUMB_CACHE.keys()) {
+      if (!fresh.has(rel) || !fresh.get(rel) || previous.get(rel) !== fresh.get(rel)) THUMB_CACHE.delete(rel);
+    }
     if (!libItems.length) {
+      filterLibrary();
       // 诊断显形：显示后端 stderr 三态诊断（isdir / pdf_recursive）而非静默占位
       const diag = raw.stderr
         ? `<br><span class="muted">后端诊断：<br>${String(raw.stderr).replace(/</g, '&lt;')}</span>`
         : '';
-      lib.innerHTML = `<div class="hero-p">「${esc(dir)}」暂无 PDF。<br><span class="muted">已启用递归扫描（子目录内 PDF 也会列出）。若确认此处确有 PDF 却仍为空，请把本诊断截图回传：<br>返回条数：${libItems.length}${diag}</span></div>`;
+      lib.innerHTML = `<div class="hero-p">「${esc(dir)}」暂无 PDF。<br><span class="muted">已启用递归扫描（子目录内 PDF 也会列出）。请检查目录权限，或重新选择曲库。${diag}</span></div>`;
       statText.textContent = '曲库为空：' + dir;
       return;
     }
@@ -1276,7 +1393,7 @@ async function loadLibrary() {
   }
 }
 
-$('libSearch').addEventListener('input', filterLibrary);
+$('libSearch').addEventListener('input', () => { $('libGrid').scrollTop = 0; filterLibrary(); });
 
 // ============ 巡检 ============
 let inspRows = [];
