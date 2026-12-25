@@ -51,7 +51,7 @@ fn get_py_diag() -> String {
 }
 
 fn python_ready(cmd: &mut Command) -> bool {
-    cmd.arg("-c").arg("import fitz, PIL, numpy");
+    cmd.args(["-B", "-X", "utf8", "-c", "import sys, fitz, PIL, numpy; sys.exit(sys.version_info < (3, 11))"]);
     hide_console(cmd);
     match cmd.output() {
         Ok(o) => o.status.success(),
@@ -76,8 +76,11 @@ fn is_windowsapps_stub(path: &std::path::Path) -> bool {
 
 fn resolve_python_uncached(app: &tauri::AppHandle) -> String {
     if let Ok(p) = env::var("SCORE_PYTHON") {
-        if !p.trim().is_empty() {
-            return p;
+        let candidate = p.trim().trim_matches('"');
+        if !candidate.is_empty() && !is_windowsapps_stub(std::path::Path::new(candidate))
+            && python_ready(&mut Command::new(candidate))
+        {
+            return candidate.to_string();
         }
     }
     // ① 内嵌 python_dist：exe 同级优先（NSIS 版 python_dist 在 $INSTDIR\python_dist），
@@ -128,7 +131,7 @@ fn resolve_python_uncached(app: &tauri::AppHandle) -> String {
 fn real_python_path(c: &str, pre: &[&str]) -> Option<String> {
     let mut cmd = Command::new(c);
     cmd.args(pre);
-    cmd.arg("-c").arg("import sys; print(sys.executable)");
+    cmd.args(["-X", "utf8", "-c", "import sys; print(sys.executable)"]);
     hide_console(&mut cmd);
     if let Ok(o) = cmd.output() {
         if o.status.success() {
@@ -757,18 +760,36 @@ async fn env_doctor(app: tauri::AppHandle) -> String {
         if !std::path::Path::new(&script).is_file() {
             return serde_json::json!({"ok":false,"items":[],"error":"缺少处理脚本，请完整解压便携包或重新安装。"}).to_string();
         }
+        let python = resolve_python(&app);
         let out = run_python_json(&app, &script, &["--env-doctor"]);
-        if !out.lines().last().and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .is_some_and(|v| v["items"].is_array()) {
-            return serde_json::json!({"ok":false,"items":[],"error":"无法运行 Python 体检，请检查 python_dist 和脚本是否齐全，或重新安装。"}).to_string();
+        let mut data = out.lines().last()
+            .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|v| v["items"].is_array())
+            .unwrap_or_else(|| serde_json::json!({
+                "ok":false, "need":1, "items":[],
+                "error":"处理运行时无法启动。请完整解压或重新安装，检查 python_dist 目录及 Microsoft Visual C++ 2015–2022 x64 运行库。"
+            }));
+        if let Some(items) = data["items"].as_array_mut() {
+            let dir = std::path::Path::new(&script).parent().unwrap_or(std::path::Path::new("."));
+            for file in ["library_ops.py", "chord_diagram.py", "jianpu_render.py"] {
+                if !dir.join(file).is_file() {
+                    items.push(serde_json::json!({"id":file,"name":"程序文件","status":"bad",
+                        "detail":format!("缺少 {}，请完整解压或重新安装。",file)}));
+                }
+            }
+            if !dir.join("python_dist").join("python.exe").is_file() && python != "python"
+                && env::var_os("SCORE_PYTHON").is_none()
+            {
+                items.push(serde_json::json!({"id":"runtime","name":"内置运行时","status":"warn",
+                    "detail":"正在使用系统 Python。换机前请完整解压便携包。"}));
+            }
+            if !items.is_empty() {
+                let need = items.iter().filter(|i| i["status"] != "ok").count();
+                data["need"] = serde_json::json!(need);
+                data["ok"] = serde_json::json!(need == 0);
+            }
         }
-        let last = out.lines().last().unwrap_or("").trim().to_string();
-        if last.starts_with('{') {
-            last
-        } else {
-            format!("{{\"ok\":false,\"need\":0,\"items\":[],\"error\":\"{}\"}}",
-                    last.replace('"', "'").chars().take(200).collect::<String>())
-        }
+        data.to_string()
     })
     .await
     .unwrap_or_else(|_| "{\"ok\":false,\"need\":0,\"items\":[]}".into())
@@ -863,7 +884,21 @@ async fn directory_available(dir: String) -> bool {
         .await.unwrap_or(false)
 }
 
+#[cfg(target_os = "windows")]
+fn startup_error(message: &str) {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    unsafe {
+        let _ = MessageBoxW(None, &HSTRING::from(message), &HSTRING::from("曲谱工坊"), MB_ICONERROR | MB_OK);
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "windows")]
+    if tauri::webview_version().is_err() {
+        startup_error("无法启动界面。请安装或修复 Microsoft Edge WebView2 Runtime（x64），再重新打开曲谱工坊。\nhttps://developer.microsoft.com/microsoft-edge/webview2/");
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![

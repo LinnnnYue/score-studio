@@ -54,6 +54,9 @@ def _add_tree(z, src, prefix):
 def main():
     if not os.path.isfile(EXE):
         fail(f"未找到 release 产物：{EXE}\n请先运行 `npx tauri build` 完成编译。")
+    with open(EXE, "rb") as binary:
+        if b"__TAURI_BUNDLE_TYPE_VAR_UNK" not in binary.read():
+            fail("主程序包含安装器标记或版本不兼容，请等 Tauri 构建结束后再打包。")
     if os.path.exists(ZIP_NAME):
         fail("目标文件已存在，请先将旧版移出输出目录。")
     prepare()
@@ -61,7 +64,8 @@ def main():
         f"曲谱工坊 {VERSION} · Windows x64 便携版\n"
         "完整解压到新目录，再运行 score-studio.exe。请保留全部子目录。\n"
         "内置 Python 和 Node.js，界面需要 WebView2。首次启动请选择已有曲库目录。\n"
-        "本地图片和 PDF 可离线处理。部分网页和简谱功能需要 Edge，五线谱排版建议安装 MuseScore 4。\n"
+        "本地图片和 PDF 可离线处理。部分网页和简谱功能需要 Edge，五线谱和和弦谱排版需要 MuseScore 4。\n"
+        "若界面无法启动，请安装或修复 WebView2 Runtime x64 和 Microsoft Visual C++ 2015–2022 x64 运行库。\n"
         "请仅处理有权使用的素材，批量改名前请备份曲库。组件说明见 THIRD_PARTY.md。\n"
     )
 

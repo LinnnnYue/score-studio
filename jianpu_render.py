@@ -198,6 +198,14 @@ def parse_musicxml(xml: str) -> dict:
     每个 measure = {number, rehearsal, notes:[...]}
     每个 note = {deg, acc, oct, right, under, dots, is_rest, lyric, tie}
     """
+    # Normalize whitespace and keep the first part, even when IDs use single quotes.
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(xml)
+    first = root.find('part')
+    if first is not None:
+        body_xml = ET.tostring(first, encoding='unicode')
+    else:
+        body_xml = xml
     # ── 全局属性（取第一个 attributes 块，转调情况极少且简谱只取主调）──
     fifths = 0
     m = re.search(r'<fifths>\s*(-?\d+)\s*</fifths>', xml)
@@ -226,11 +234,14 @@ def parse_musicxml(xml: str) -> dict:
         divisions = max(1, int(m.group(1)))
     quarter_div = divisions * 4.0 / float(beat_type) if beat_type else float(divisions)
 
-    body = _first_part(xml)
+    body = body_xml
     measures_raw = _measure_blocks(body) or _split_measures(body)
 
     measures = []
     for num, inner in measures_raw:
+        change = re.search(r'<divisions>\s*(\d+)\s*</divisions>', inner)
+        if change:
+            quarter_div = max(1, int(change.group(1))) * 4.0 / beat_type
         rehearsal = ''
         rm = re.search(r'<rehearsal[^>]*>([^<]*)</rehearsal>', inner)
         if rm:
@@ -242,7 +253,7 @@ def parse_musicxml(xml: str) -> dict:
 
             is_rest = '<rest' in blk
             # 和弦音（<chord/>）在同一拍叠置，简谱主旋律只保留第一个
-            if '<chord/>' in blk:
+            if re.search(r'<chord\b', blk) or re.search(r'<staff>\s*(?!1\s*</staff>)\d+', blk):
                 continue
 
             # 时值：用 duration（权威值，**已含附点**），无则按 <type> 推算
@@ -542,12 +553,13 @@ def html_to_pdf(html_path: str, pdf_path: str, find_edge, cdp_ws_cls,
     abs_pdf = os.path.abspath(pdf_path)
     os.makedirs(os.path.dirname(abs_pdf) or '.', exist_ok=True)
 
-    args = [edge, "--headless=new", "--disable-gpu", "--no-sandbox",
+    from pathlib import Path
+    args = [edge, "--headless=new", "--disable-gpu",
             "--no-proxy-server", "--no-first-run", "--remote-allow-origins=*",
             "--disable-extensions", "--window-size=900,1400",
             "--remote-debugging-port=%d" % port,
             "--user-data-dir=" + profile,
-            "file:///" + abs_html.replace('\\', '/')]
+            Path(abs_html).as_uri()]
 
     proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     import urllib.request as _ur
@@ -596,7 +608,11 @@ def html_to_pdf(html_path: str, pdf_path: str, find_edge, cdp_ws_cls,
     finally:
         try:
             proc.terminate()
-        except Exception:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        except OSError:
             pass
         shutil.rmtree(profile, ignore_errors=True)
 

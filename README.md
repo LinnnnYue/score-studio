@@ -39,10 +39,10 @@ Tauri 2 · Python 子进程管线 · 无边框窗口 · 本地优先
 | 小提琴单行 | 有可用旋律数据和 MuseScore 4 时排版 |
 | 钢琴大谱表 | 取决于双谱表数据和 MuseScore 4 |
 | 数字简谱 | 需要可用的旋律数据和 Edge，复杂声部与调拍变化需人工核对 |
-| 吉他和弦谱 | 有对应数据时附六弦指法表 |
-| 尤克里里和弦谱 | 有对应数据时附四弦指法表 |
+| 吉他和弦谱 | MuseScore 4 排主谱，Edge 打印匹配的六弦指法表 |
+| 尤克里里和弦谱 | MuseScore 4 排主谱，Edge 打印匹配的四弦指法表 |
 
-谱种设置用于支持的酷狗来源。指法表缺失时会提示，和弦谱不包含 TAB。虫虫单行排版需要 MuseScore 4，本版未附第三方网页备用渲染工具及字体。
+谱种设置用于支持的酷狗来源。来源数据不足时，钢琴和简谱会停止导出。单声部双谱表按上方谱表提取旋律。指法表缺失、弦数不符或未覆盖主谱和弦时，只保留主谱并提示，和弦谱不包含 TAB。虫虫单行排版需要 MuseScore 4，本版未附第三方网页备用渲染工具及字体。
 
 ### II. 曲库 · 形制墙
 - **真实封面**：PyMuPDF 渲染 PDF 首页缩略图（按 `basename+size+mtime` 缓存）
@@ -67,11 +67,19 @@ Tauri 2 · Python 子进程管线 · 无边框窗口 · 本地优先
 
 [下载 Windows x64 最新版](https://github.com/LinnnnYue/score-studio/releases/latest)。各包的大小和 SHA-256 见对应发行说明。
 
-- 安装版 `Score-Studio_0.3.15_x64-setup.exe` 支持开始菜单与卸载，安装时可能要求管理员权限。
-- 便携版 `Score-Studio-Portable_0.3.15_x64.zip` 请完整解压到新目录，再双击 `score-studio.exe`。请勿跨版本混用程序和脚本。
+- 安装版 `Score-Studio_0.3.16_x64-setup.exe` 支持开始菜单与卸载，安装时可能要求管理员权限。
+- 便携版 `Score-Studio-Portable_0.3.16_x64.zip` 请完整解压到新目录，再双击 `score-studio.exe`。请勿跨版本混用程序和脚本。
 - 两版均内置 Python 和 Node.js。桌面界面依赖 WebView2。首次启动请选择已有目录。曲库移动后请重新选择。
 - 本地整理可离线使用。部分来源需要 Edge 或 [MuseScore 4](https://musescore.org/zh-hans/download)。设置中可检查组件。自动安装需要官方校验值，校验失败时请手动安装。
 - 巡检改名前请备份。当前会话可撤销最近一批成功改名，恢复文件名及曲名、歌手、专辑字段。切换目录或退出后失效，撤销不会恢复文件的逐字节副本。
+
+### 换机与故障排查
+
+请复制完整便携目录，或在新电脑上重新安装。旧曲库路径失效时会重新提示选择目录。先用一张本地图片验证能否生成 PDF，再到「设置 → 运行环境」检查所需组件。
+
+- 无法打开窗口时，检查 [WebView2 Runtime x64](https://developer.microsoft.com/microsoft-edge/webview2/)。
+- 处理运行时启动失败时，检查解压是否完整和 [Visual C++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。使用自定义 Python 时需要 Python 3.11+、PyMuPDF、Pillow 和 NumPy。
+- 缺少 MuseScore 或 Edge 不影响本地图片和 PDF 整理。简谱及和弦指法表打印需要 Edge 浏览器，单独的 WebView2 Runtime 无法代替它。
 
 ### 典型工作流
 1. **处理**：把微信文章 / 弹琴吧链接或本地曲谱图片拖进处理台 → 一键生成统一形制 PDF
@@ -106,6 +114,8 @@ cargo check --manifest-path src-tauri/Cargo.toml --locked
 npm run tauri -- build --bundles nsis
 py -3 -X utf8 make_portable.py
 ```
+
+安装 MuseScore 4 和 Edge 后，在 PowerShell 设置 `$env:SCORE_RENDER_TESTS='1'` 再运行 `npm test`，可用离线样本实际生成并检查五种 PDF。未设置时跳过两项真实排版测试。安装版构建完全结束后再生成便携包，避免带入安装器标记。用 7-Zip 将安装版解包至空目录，启动前运行 `py -3 tests/check_bundle.py <便携包路径> <安装版解包目录>` 核对程序和运行时。
 
 打包脚本会检查运行环境并整理资源。安装包输出到 src-tauri/target/release/bundle/nsis，便携包输出到仓库根目录。已有 python_dist 或同名便携包时，先自行备份。参见[第三方组件说明](docs/THIRD_PARTY.md)。
 

@@ -191,25 +191,68 @@ h1 { font-size: 20pt; text-align:center; margin:0 0 2mm; font-weight:600; letter
 """
 
 
+def _chord_key(name):
+    name = name.strip().replace('♯', '#').replace('♭', 'b')
+    return re.sub(r':(maj|min)?', lambda m: 'm' if m[1] == 'min' else
+                  ('maj' if m[1] == 'maj' and m.end() < len(name) else ''), name)
+
+
+def _grid_svg(raw, label, strings):
+    """Only accept a labelled, static grid with the expected number of strings."""
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(raw)
+    for el in root.iter():
+        el.tag = el.tag.removeprefix('{http://www.w3.org/2000/svg}')
+        if el.tag not in {'svg', 'circle', 'path', 'line', 'rect', 'text', 'g', 'tspan'}:
+            raise ValueError('未知指法图元素')
+        for key in list(el.attrib):
+            if key not in {'x','y','x1','y1','x2','y2','width','height','viewBox','d','cx','cy',
+                           'r','rx','ry','transform','font-family','font-size','font-weight',
+                           'stroke-width','text-anchor','stroke','fill','stroke-linecap','opacity'}:
+                del el.attrib[key]
+            elif 'url' in el.attrib[key].lower() or '\\' in el.attrib[key]:
+                raise ValueError('指法图引用外部资源')
+    if root.tag != 'svg' or not label or root.find('rect') is None:
+        raise ValueError('缺少指法图边框')
+    if label not in {''.join(t.itertext()).strip() for t in root.iter('text')}:
+        raise ValueError('和弦名不一致')
+    # The source uses a rectangle for the outside strings + path segments inside.
+    for path in root.iter('path'):
+        segments = re.findall(r'M\s*([\d.]+)[,\s]+([\d.]+)\s*L\s*([\d.]+)[,\s]+([\d.]+)', path.get('d', ''))
+        vertical = {float(x) for x,y,u,v in segments if float(x)==float(u) and float(y)!=float(v)}
+        if len(vertical) + 2 == strings:
+            if 'viewBox' not in root.attrib:
+                w, h = float(root.get('width', 0)), float(root.get('height', 0))
+                if not (0 < w < 1000 and 0 < h < 1000):
+                    raise ValueError('指法图尺寸无效')
+                root.set('viewBox', f'0 0 {w} {h}')
+            return ET.tostring(root, encoding='unicode')
+    raise ValueError('指法图弦数不符')
+
+
+def validate_table(table, strings, required=()):
+    instrument = '尤克里里' if strings == 4 else '吉他'
+    if (table.get('meta') or {}).get('instrument') not in ('', None, instrument):
+        return False
+    try:
+        names = set()
+        for item in table.get('chords') or []:
+            label = item['label'].strip()
+            _grid_svg(item['html'], label, strings)
+            names.add(_chord_key(label))
+        return bool(names) and all(_chord_key(ch) in names for ch in required)
+    except (KeyError, TypeError, ValueError, AttributeError, SyntaxError):
+        return False
+
+
 def build_html(chords: list, title: str, subtitle: str, meta: dict) -> str:
     """指法表页 HTML。chords = [{label, html}]，html 为酷狗原始 SVG 源。"""
-    parts = []
-    for c in chords:
-        svg = (c.get('html') or '').strip()
-        svg = re.sub(r'<svg\s', '<svg xmlns="http://www.w3.org/2000/svg" ', svg, count=1)
-        # ⚠ 酷狗给的 SVG 只有 width/height、没有 viewBox —— 没有 viewBox 时
-        #   CSS 放大外层盒子只会留白，内部图元保持原像素坐标不缩放（实测）。
-        #   补一个 viewBox，图形才会跟着 34mm 的格子等比放大。
-        if 'viewBox' not in svg:
-            m = re.search(r'\bwidth="([\d.]+)"\s+height="([\d.]+)"', svg)
-            if m:
-                svg = svg.replace('<svg ',
-                                  f'<svg viewBox="0 0 {m.group(1)} {m.group(2)}" ', 1)
-        # 和弦名已画在 SVG 内（蓝色 text），不再叠加第二份，避免重复标注
-        parts.append(f'<div class="cell">{svg}</div>')
-
     inst = meta.get('instrument') or ''
     strings = '4' if inst == '尤克里里' else '6'
+    parts = []
+    for c in chords:
+        svg = _grid_svg(c['html'], c['label'].strip(), int(strings))
+        parts.append(f'<div class="cell">{svg}</div>')
     bits = []
     if inst:
         bits.append(f'<span>{_esc(inst)}谱</span>')
@@ -255,7 +298,14 @@ def render_diagram_pdf(chords: list, title: str, subtitle: str, meta: dict,
         hp = os.path.join(tmpdir, 'chords.html')
         with open(hp, 'w', encoding='utf-8', newline='') as f:
             f.write(html)
-        return bool(_jp.html_to_pdf(hp, out_pdf, find_edge, cdp_ws_cls))
+        if not _jp.html_to_pdf(hp, out_pdf, find_edge, cdp_ws_cls):
+            return False
+        import fitz
+        with fitz.open(out_pdf) as doc:
+            text = ''.join(''.join(p.get_text().split()) for p in doc)
+            tuning = 'GCEA' if meta.get('instrument') == '尤克里里' else 'EADGBE'
+            return (tuning in text and all(c['label'].strip() in text for c in chords)
+                    and any(p.get_drawings() for p in doc))
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -268,13 +318,14 @@ def merge_pdf_front(main_pdf: str, extra_pdf: str, out_pdf: str) -> bool:
         print('[和弦图] 未安装 PyMuPDF，指法表不合并')
         return False
     try:
-        a = fitz.open(main_pdf)
-        b = fitz.open(extra_pdf)
-        a.insert_pdf(b)
-        a.save(out_pdf, garbage=3, deflate=True)
-        a.close()
-        b.close()
-        return True
+        with fitz.open(main_pdf) as a, fitz.open(extra_pdf) as b:
+            if a.is_repaired or b.is_repaired or not len(a) or not len(b):
+                return False
+            expected = len(a) + len(b)
+            a.insert_pdf(b)
+            a.save(out_pdf, garbage=3, deflate=True)
+        with fitz.open(out_pdf) as result:
+            return not result.is_repaired and len(result) == expected
     except Exception as e:
         print(f'[和弦图] 合并失败：{str(e)[:100]}')
         return False
