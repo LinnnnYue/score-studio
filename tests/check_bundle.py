@@ -181,10 +181,10 @@ def check_exe(portable: Portable, installer: Installer) -> list[str]:
         return []
     left, right = portable.read(EXE), installer.read(EXE)
     problems: list[str] = []
-    if BUNDLE_UNK not in left:
-        problems.append(f"{PORTABLE} {EXE} 缺少 {BUNDLE_UNK.decode()}")
-    if BUNDLE_NSS in left:
-        problems.append(f"{PORTABLE} {EXE} 不应包含 {BUNDLE_NSS.decode()}")
+    # Tauri also embeds an NSS comparison constant in both executables.
+    # Only one placeholder may be patched, with all other bytes unchanged.
+    if left.count(BUNDLE_UNK) != 1:
+        problems.append(f"{PORTABLE} {EXE} 必须恰好包含一个 {BUNDLE_UNK.decode()}")
     if right != left.replace(BUNDLE_UNK, BUNDLE_NSS):
         problems.append(f"{EXE} 除 UNK 替换为 NSS 外存在其他差异")
     return problems
