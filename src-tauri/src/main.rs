@@ -871,7 +871,8 @@ fn apply_rounded_corners<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
             if GetClientRect(hwnd, &mut rect).is_ok() {
                 let w = rect.right - rect.left;
                 let h = rect.bottom - rect.top;
-                let radius = 16;
+                if w <= 0 || h <= 0 { return; }
+                let radius = (16.0 * window.scale_factor().unwrap_or(1.0)).round() as i32;
                 let rgn = CreateRoundRectRgn(0, 0, w, h, radius * 2, radius * 2);
                 if !rgn.is_invalid() {
                     SetWindowRgn(hwnd, Some(rgn), true);
@@ -885,6 +886,26 @@ fn apply_rounded_corners<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
 async fn directory_available(dir: String) -> bool {
     tauri::async_runtime::spawn_blocking(move || std::path::Path::new(&dir).is_dir())
         .await.unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+fn fit_work_area<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    if window.is_maximized().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let (Ok(Some(monitor)), Ok(size)) = (window.current_monitor(), window.outer_size()) else {
+        return;
+    };
+    let area = monitor.work_area();
+    let width = size.width.min(area.size.width);
+    let height = size.height.min(area.size.height);
+    if size.width > width || size.height > height {
+        let _ = window.set_size(tauri::PhysicalSize::new(width, height));
+        let _ = window.set_position(tauri::PhysicalPosition::new(
+            area.position.x + ((area.size.width - width) / 2) as i32,
+            area.position.y + ((area.size.height - height) / 2) as i32,
+        ));
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -965,10 +986,14 @@ fn main() {
             // Windows：用 SetWindowRgn 把窗体裁剪为圆角，配合 CSS 半径对齐。
             #[cfg(target_os = "windows")]
             if let Some(window) = app.get_webview_window("main") {
+                fit_work_area(&window);
                 apply_rounded_corners(&window);
                 let window_for_events = window.clone();
                 let _ = window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::Resized(_) = event {
+                    if matches!(event, tauri::WindowEvent::ScaleFactorChanged { .. }) {
+                        fit_work_area(&window_for_events);
+                    }
+                    if matches!(event, tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }) {
                         apply_rounded_corners(&window_for_events);
                     }
                 });
