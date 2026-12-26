@@ -1,5 +1,6 @@
 """Validate dependencies and assemble the same runtime trees for NSIS and ZIP."""
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -7,6 +8,27 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 TAURI = ROOT / "src-tauri"
 ENGINE = TAURI / "resources/ccmz-engine"
+
+
+def copy_app_crt(destination):
+    """Use only the x64 redistributable directory shipped with the build tools."""
+    if os.environ.get("SCORE_VC_REDIST"):
+        directories = [Path(os.environ["SCORE_VC_REDIST"])]
+    else:
+        finder = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+        paths = subprocess.check_output(
+            [finder, "-products", "*", "-utf8", "-find", r"VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\msvcp140.dll"],
+            encoding="utf-8").splitlines()
+        directories = [Path(p).parent for p in paths if p]
+    required = ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll")
+    for directory in directories:
+        if directory.parent.name.lower() != "x64" or not directory.match("Microsoft.VC*.CRT"):
+            continue
+        if all((directory / name).is_file() for name in required):
+            for dll in directory.glob("*.dll"):
+                shutil.copy2(dll, destination / dll.name)
+            return
+    raise FileNotFoundError("需要 Visual Studio x64 C++ 可再分发组件。请检查 SCORE_VC_REDIST。")
 
 
 def prepare():
@@ -41,6 +63,7 @@ def prepare():
     shutil.copytree(python, py, ignore=shutil.ignore_patterns(
         "__pycache__", "*.pyc", "*.log", "Scripts", "pip", "pip-*.dist-info",
         "sheet_pipeline.py", "library_ops.py", "chord_diagram.py", "jianpu_render.py"))
+    copy_app_crt(py)
     subprocess.run([py / "python.exe", "-B", "-c",
                     "import fitz, PIL, numpy, ddddocr, rapidocr_onnxruntime"], check=True)
     subprocess.run([web / "node.exe", "-e", "require('puppeteer-core')"], cwd=web, check=True)

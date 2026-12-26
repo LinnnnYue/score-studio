@@ -1390,33 +1390,53 @@ def _pulu_keep_first_part(x: str):
         for item in list(listing):
             if item.tag == 'part-group' or (item.tag == 'score-part' and item.get('id') != first.get('id')):
                 listing.remove(item)
+    from fractions import Fraction
+    divisions = 1
     for measure in first.findall('measure'):
-        # Each backup starts a separate voice. Keep timing only for retained voices.
-        streams = [[]]
-        for item in list(measure):
-            if item.tag == 'backup':
-                streams.append([])
-            streams[-1].append(item)
-        kept = False
-        for stream in streams:
-            staffs = {el.findtext('staff', '1').strip() for el in stream if el.tag == 'note'}
-            if len(staffs) > 1:
-                raise ValueError("同一声部跨谱表，无法可靠分离旋律，请选择钢琴大谱表。")
-            lower = bool(staffs and '1' not in staffs)
-            for el in stream:
-                if el.tag == 'attributes':
-                    for attr in list(el):
-                        if attr.tag == 'staves':
-                            attr.text = '1'
-                        elif attr.tag in ('clef','key','time','staff-details','transpose','measure-style') and attr.get('number','1') != '1':
-                            el.remove(attr)
-                elif el.tag == 'backup':
-                    if lower or not kept:
-                        measure.remove(el)
-                elif (el.findtext('staff', '1').strip() != '1' or
-                      (lower and el.tag in ('note','forward','harmony','direction') and el.find('staff') is None)):
-                    measure.remove(el)
-            kept |= '1' in staffs
+        # A backup is relative to the source cursor, not to the previous retained staff.
+        # Advance both cursors independently and emit only the moves that are still needed.
+        source = target = Fraction()
+        kept_base = False
+        original = list(measure)
+        measure[:] = []
+        for item in original:
+            tag = item.tag
+            if tag == 'attributes':
+                new_unit = int(item.findtext('divisions', str(divisions)))
+                if new_unit <= 0 or (new_unit != divisions and source != target):
+                    raise ValueError("无法跨时值单位准确分离声部，请选择钢琴大谱表。")
+                divisions = new_unit
+                for attr in list(item):
+                    if attr.tag == 'staves':
+                        attr.text = '1'
+                    elif attr.tag in ('clef','key','time','staff-details','transpose','measure-style') and attr.get('number','1') != '1':
+                        item.remove(attr)
+            if tag in ('backup', 'forward'):
+                kept_base = False
+                delta = Fraction(item.findtext('duration','0')) / divisions
+                source += delta if tag == 'forward' else -delta
+                if delta <= 0 or source < 0:
+                    raise ValueError("源谱声部时间无效，未导出。")
+                continue
+            stacked = tag == 'note' and item.find('chord') is not None
+            upper = item.findtext('staff', '1').strip() == '1'
+            start = source
+            if tag == 'note' and not stacked:
+                kept_base = upper
+                source += Fraction(item.findtext('duration', '0')) / divisions
+            if not upper:
+                continue
+            if stacked and not kept_base:
+                raise ValueError("叠音跨谱表，无法可靠提取，请选择钢琴大谱表。")
+            if tag in ('note', 'direction', 'harmony', 'figured-bass') and not stacked:
+                move = (start - target) * divisions
+                if move.denominator != 1:
+                    raise ValueError("无法准确还原声部起点，请选择钢琴大谱表。")
+                if move:
+                    step = ET.SubElement(measure, 'forward' if move > 0 else 'backup')
+                    ET.SubElement(step, 'duration').text = str(abs(move))
+                target = source
+            measure.append(item)
     if first.find('.//note') is None:
         raise ValueError("第一谱表无可用内容，未生成单行谱。")
     return ET.tostring(root, encoding='unicode'), dropped
@@ -3328,6 +3348,11 @@ def process_pulu(input_str: str, output_dir: str, custom: str = "",
 
         import xml.etree.ElementTree as ET
         root = ET.fromstring(raw)
+        if root.tag.startswith('{') and root.tag.endswith('}score-partwise'):
+            namespace = root.tag[:-len('score-partwise')]
+            for element in root.iter():
+                element.tag = element.tag.removeprefix(namespace)
+            raw = ET.tostring(root, encoding='unicode')
         if root.tag != 'score-partwise' or root.find('part/measure/note') is None:
             raise ValueError("当前谱种需要按声部分组的 MusicXML 数据。")
         if sheet_kind == 'piano' and _staff_count(root) < 2:

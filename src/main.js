@@ -54,7 +54,7 @@ const KIND_KEY = 'scorestudio.sheetkind';
 const KIND_META = {
   violin:  { name: '小提琴单行', note: '提取第一声部的上方谱表，保留旋律和歌词。使用 <b>MuseScore 4</b> 排版。跨谱表内容无法可靠分离时会提示。' },
   piano:   { name: '钢琴大谱表', note: '保留双手谱表，使用 <b>MuseScore 4</b> 排版。来源只有单谱表时，请改选小提琴单行。' },
-  jianpu:  { name: '数字简谱', note: '将上方谱表翻译为首调数字简谱，使用 <b>Microsoft Edge</b> 打印。复杂多声部、转调和变拍请对照原谱复核。' },
+  jianpu:  { name: '数字简谱', note: '按上方谱表分声部排版，叠音纵向排列，使用 <b>Microsoft Edge</b> 打印。跨谱表和复杂节奏请对照原谱复核。' },
   guitar:  { name: '吉他和弦谱', note: '使用 <b>MuseScore 4</b> 排版和弦与歌词。指法表需要 Edge 和匹配的六弦图（EADGBE）。缺图或不匹配时保留主谱并提示。' },
   ukulele: { name: '尤克里里和弦谱', note: '使用 <b>MuseScore 4</b> 排版和弦与歌词。指法表需要 Edge 和匹配的四弦图（GCEA）。缺图或不匹配时保留主谱并提示。' },
 };
@@ -1216,12 +1216,12 @@ function ensureThumbObserver() {
   if (thumbObserver) return thumbObserver;
   thumbObserver = new IntersectionObserver((entries, obs) => {
     entries.forEach((en) => {
-      if (!en.isIntersecting) return;
+      if (!en.isIntersecting || !en.target.isConnected) return;
       const wrap = en.target;
       obs.unobserve(wrap);
       queueThumb(wrap);
     });
-  }, { rootMargin: '240px' });
+  }, { root: $('libGrid'), rootMargin: '320px 0px' });
   return thumbObserver;
 }
 
@@ -1268,14 +1268,78 @@ async function flushThumbs() {
     if (id !== libraryRequest || dir !== dirBox.textContent) return;
     wraps.forEach((w) => {
       const rel = w.dataset.name;
-      if (!slice.includes(rel) || !map[rel]) return;
+      if (w.isConnected === false || !slice.includes(rel) || !map[rel]) return;
       THUMB_CACHE.set(rel, map[rel]);
       fillThumb(w, map[rel]);
     });
   }
 }
 
+// Keep the same score in view when density or display scaling changes.
+const coverSizes = { standard: '标准封面', large: '大封面', compact: '紧凑封面' };
+const coverSizeKey = 'scorestudio.coverSize';
+const coverGrid = $('libGrid');
+let scrollAnchor = null;
+let coverSize = 'standard';
+try {
+  const value = localStorage.getItem(coverSizeKey);
+  if (Object.hasOwn(coverSizes, value)) coverSize = value;
+} catch (_) {}
+
+function rememberCover() {
+  const first = coverGrid.firstElementChild;
+  if (!first?.classList.contains('card')) return;
+  const style = getComputedStyle(coverGrid);
+  const columns = Math.max(1, style.gridTemplateColumns.split(' ').length);
+  const row = Math.floor(coverGrid.scrollTop / Math.max(1, first.offsetHeight + parseFloat(style.rowGap)));
+  const anchor = coverGrid.children[Math.min(coverGrid.children.length - 1, row * columns)];
+  scrollAnchor = anchor || null;
+}
+
+function restoreCover() {
+  if (scrollAnchor && coverGrid.contains(scrollAnchor)) {
+    coverGrid.scrollTop = scrollAnchor.offsetTop - coverGrid.firstElementChild.offsetTop;
+  }
+}
+
+function sizeCovers() {
+  coverGrid.dataset.density = coverSize;
+  $('libDensity').textContent = coverSizes[coverSize];
+  $('libDensity').title = '切换封面尺寸 · 当前为' + coverSizes[coverSize];
+  $('libDensity').setAttribute?.('aria-label', $('libDensity').title);
+}
+
+sizeCovers();
+$('libDensity').onclick = () => {
+  rememberCover();
+  const choices = Object.keys(coverSizes);
+  coverSize = choices[(choices.indexOf(coverSize) + 1) % choices.length];
+  try { localStorage.setItem(coverSizeKey, coverSize); } catch (_) {}
+  sizeCovers();
+  restoreCover();
+};
+coverGrid.addEventListener('scroll', rememberCover, { passive: true });
+if (typeof ResizeObserver !== 'undefined') {
+  new ResizeObserver(() => {
+    if (coverGrid.clientWidth) restoreCover();
+  }).observe(coverGrid);
+}
+coverGrid.addEventListener('keydown', e => {
+  if (!e.target.classList.contains('lib-open')) return;
+  const columns = getComputedStyle(coverGrid).gridTemplateColumns.split(' ').length;
+  const move = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -columns, ArrowDown: columns }[e.key];
+  if (!move) return;
+  e.preventDefault();
+  const index = Array.prototype.indexOf.call(coverGrid.children, e.target.closest('.card'));
+  const next = coverGrid.children[index + move];
+  if (next) {
+    next.querySelector('.lib-open').focus({ preventScroll: true });
+    next.scrollIntoView({ block: 'nearest' });
+  }
+});
+
 function renderLibrary(items) {
+  scrollAnchor = null;
   const lib = $('libGrid');
   thumbObserver?.disconnect();
   thumbQueue.clear();
@@ -1307,7 +1371,7 @@ function renderLibrary(items) {
       <div class="cap">
         <div class="n">${esc(it.title || it.name.replace(/\.pdf$/i, ''))}</div>
         <div class="a">${esc(it.artist) || '作者待确认'} ${themeChip}</div>
-        ${folder ? '<div class="lib-folder">' + esc(folder) + '</div>' : ''}
+        <div class="lib-folder">${esc(folder)}</div>
         ${meta}
       </div>
       <button type="button" class="lib-open" aria-label="打开 ${esc(rel)}"></button>

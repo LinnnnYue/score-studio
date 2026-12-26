@@ -203,8 +203,57 @@ def _timed_cells(note):
     return [dict(note, right=marks[0], under=marks[1], dots=marks[2])]
 
 
+def _voice_cells(entries, number):
+    """Retain each independent timeline and its exact onset, including gaps."""
+    from fractions import Fraction
+    cells, end = [], Fraction()
+    for start, span, note in entries:
+        if start < end or span <= 0:
+            raise ValueError(f'第 {number} 小节同声部事件重叠或时值无效，请核对五线谱。')
+        if start > end:
+            cells.extend(_timed_cells(dict(is_rest=True, beats=float(start-end), lyric='')))
+        cells.extend(_timed_cells(note))
+        end = start + span
+    cursor = 0.0
+    for cell in cells:
+        cell['onset'] = round(cursor, 8)
+        cursor += cell['beats']
+    return cells, end
+
+
+def _aligned_measure(measure):
+    """Lay out voices on shared onset columns, without respacing each row separately."""
+    lanes = measure.get('voices') or {measure.get('voice', '1'): measure['notes']}
+    if len(lanes) == 1 and not any(n.get('stack') for n in measure['notes']):
+        return None
+    if len(lanes) > 6:
+        raise ValueError(f"第 {measure['number']} 小节含超过六个独立声部，请使用钢琴大谱表。")
+    times = sorted({n['onset'] for notes in lanes.values() for n in notes})
+    widths = {t: 20 for t in times}
+    for notes in lanes.values():
+        for n in notes:
+            widths[n['onset']] = max(widths[n['onset']], 20 + 13*n.get('right',0) +
+                                     6*bool(n.get('acc')) + 4*n.get('dots',0))
+    if sum(widths.values()) > 595:
+        raise ValueError(f"第 {measure['number']} 小节多声部过密，无法清晰对齐，请使用五线谱。")
+    end = max(round(n['onset'] + n['beats'], 8) for notes in lanes.values() for n in notes)
+    cols = ' '.join(f'minmax({widths[t]}px,{max(0.1, (u-t)**0.5):.4f}fr)'
+                    for t, u in zip(times, times[1:]+[end]))
+    rows = []
+    for voice, notes in lanes.items():
+        cells = []
+        for n in notes:
+            col = times.index(n['onset']) + 1
+            pitches = list(reversed(n.get('stack', []))) + [n]
+            content = ''.join(_note_html(p) for p in pitches)
+            cells.append(f'<div class="onset" style="grid-column:{col}">{content}</div>')
+        rows.append(f'<div class="voice-row"><span class="voice-label">{_esc(str(voice))}</span>'
+                    f'<div class="voice-grid" style="grid-template-columns:{cols}">{"".join(cells)}</div></div>')
+    return '<div class="voices">' + ''.join(rows) + '</div>'
+
+
 def parse_musicxml(xml: str) -> dict:
-    """Read the upper staff of the first part. All durations use quarter notes."""
+    """Read all voices on the upper staff of the first part, in quarter-note units."""
     import xml.etree.ElementTree as ET
     from fractions import Fraction
     root = ET.fromstring(xml)
@@ -214,7 +263,8 @@ def parse_musicxml(xml: str) -> dict:
     if part is None:
         part = root
     title = root.findtext('work/work-title', '').strip()
-    bpm = float(part.findtext('.//per-minute', '0') or 0)
+    tempo = re.search(r'\d+(?:\.\d+)?', part.findtext('.//per-minute', ''))
+    bpm = float(tempo[0]) if tempo else 0.0
     fifths, beats, unit, divisions = 0, 4, 4, 1
     measures, bad = [], []
     warnings = set()
@@ -223,6 +273,7 @@ def parse_musicxml(xml: str) -> dict:
         number = measure.get('number') or str(index + 1)
         cursor = Fraction()
         voices = {}
+        chord_base = None
         for item in measure:
             if item.tag == 'attributes':
                 if cursor and (item.find('key') is not None or item.find('time') is not None):
@@ -235,12 +286,13 @@ def parse_musicxml(xml: str) -> dict:
                     raise ValueError(f'第 {number} 小节调号、拍号或时值单位不支持')
                 continue
             if item.tag in ('forward', 'backup'):
+                chord_base = None
                 span = Fraction(item.findtext('duration', '0')) / divisions
                 cursor += span if item.tag == 'forward' else -span
                 if cursor < 0:
                     raise ValueError(f'第 {number} 小节声部时间位置无效')
                 continue
-            if item.tag != 'note' or item.find('chord') is not None:
+            if item.tag != 'note':
                 continue
             if item.find('grace') is not None:
                 warnings.add('略过装饰音')
@@ -259,11 +311,16 @@ def parse_musicxml(xml: str) -> dict:
                 if not base:
                     raise ValueError(f'第 {number} 小节音符类型不支持')
                 span = Fraction(base) * (2 - Fraction(1, 2**len(item.findall('dot')))) * normal / actual
+            stacked = item.find('chord') is not None
+            if not stacked:
+                chord_base = None
+            staff = item.findtext('staff', '1').strip()
+            voice = item.findtext('voice', chord_base[0] if chord_base else '1').strip()
             start = cursor
-            cursor += span
-            if item.findtext('staff', '1').strip() != '1':
+            if not stacked:
+                cursor += span
+            if staff != '1':
                 continue
-            voice = item.findtext('voice', '1').strip()
             rest = item.find('rest') is not None
             if rest:
                 pitch = (0, '', 0)
@@ -280,27 +337,33 @@ def parse_musicxml(xml: str) -> dict:
                         tuplet=actual if actual != normal else 0,
                         tie_start=bool(ties & {'start','continue'}), tie_stop=bool(ties & {'stop','continue'}),
                         lyric=strip_lyric_prefix(lyric))
+            if stacked:
+                if not chord_base or chord_base[0] != voice or chord_base[1] != span or rest or chord_base[2]['is_rest']:
+                    raise ValueError(f'第 {number} 小节的叠音跨声部或时值不一致，请使用五线谱。')
+                cells = _timed_cells(note)
+                if len(cells) != 1 or len(_timed_cells(chord_base[2])) != 1:
+                    raise ValueError(f'第 {number} 小节叠音需要拆分，请使用五线谱。')
+                chord_base[2].setdefault('stack', []).append(cells[0])
+                continue
+            chord_base = (voice, span, note)
             voices.setdefault(voice, []).append((start, span, note))
 
-        if len(voices) > 1:
-            warnings.add('同谱表多声部仅保留主声部')
-        pitched = [v for v, entries in voices.items() if any(not n['is_rest'] for _, _, n in entries)]
-        choices = pitched or list(voices)
-        voice = '1' if '1' in choices else next(iter(choices), None)
-        expected = Fraction(4 * beats, unit)
-        end = Fraction()
-        notes = []
-        for start, span, note in voices.get(voice, []):
-            if start < end:
-                raise ValueError(f'第 {number} 小节同一声部发生重叠，请用五线谱核对。')
-            if start > end:
-                notes.extend(_timed_cells(dict(is_rest=True, beats=float(start-end), lyric='')))
-            notes.extend(_timed_cells(note))
-            end = start + span
-        if not notes:
+        if not voices:
             raise ValueError(f'第 {number} 小节没有可排版的上方谱表，请核对来源。')
+        expected = Fraction(4 * beats, unit)
+        order = sorted(voices, key=lambda v: (not v.isdecimal(), int(v) if v.isdecimal() else v))
+        lanes, lengths = {}, []
+        for v in order:
+            lanes[v], length = _voice_cells(voices[v], number)
+            lengths.append(length)
+        pitched = [v for v in order if any(not n['is_rest'] for n in lanes[v])]
+        voice = next(iter(pitched or order))
+        notes = lanes[voice]
+        if len(voices) > 1:
+            warnings.add('多声部已按声部分行，请核对声部与歌词')
+        end = max(lengths)
         if end != expected and not (end < expected and (index == 0 or measure.get('implicit') == 'yes')):
-            bad.append((number, float(end), len(notes)))
+            bad.append((number, float(end), sum(map(len, lanes.values()))))
         changes = []
         if previous:
             if previous[0] != fifths:
@@ -308,7 +371,7 @@ def parse_musicxml(xml: str) -> dict:
             if previous[1:] != (beats, unit):
                 changes.append(f'{beats}/{unit}')
         previous = (fifths, beats, unit)
-        measures.append(dict(number=number, notes=notes, fifths=fifths, beats=beats, beat_type=unit,
+        measures.append(dict(number=number, notes=notes, voices=lanes, fifths=fifths, beats=beats, beat_type=unit,
                              change=' · '.join(changes), expected=float(expected), voice=voice,
                              rehearsal=measure.findtext('.//rehearsal', '').strip()))
     first = measures[0] if measures else dict(fifths=0, beats=4, beat_type=4)
@@ -393,6 +456,16 @@ body {
 .sys { padding-top:8px; }
 .cell .lyr { height:auto; min-height:14px; white-space:normal; overflow-wrap:anywhere; max-width:100%; text-align:center; }
 .cell .mid { height:32px; }
+.voices { width:100%; min-width:0; }
+.voice-row { display:flex; align-items:flex-start; padding:6px 0; }
+.voice-row + .voice-row { border-top:1px dotted #bbb; padding-top:12px; }
+.voice-label { flex:0 0 38px; font-size:10px; color:#555; padding:13px 2px 0; overflow-wrap:anywhere; }
+.voice-label::before { content:"声部 "; }
+.voice-grid { flex:1; display:grid; align-items:end; min-width:0; }
+.onset { min-width:0; display:flex; flex-direction:column; justify-content:flex-end; }
+.onset .cell { flex:none !important; width:100%; }
+.onset .lyr:empty { min-height:0; }
+.onset .cell:last-child .lyr { min-height:14px; }
 .ft { text-align: center; font-size: 9px; color: #888; margin-top: 10px; }
 """
 
@@ -467,7 +540,16 @@ def build_html(doc: dict, title: str = '', subtitle: str = '',
 
     systems = []
     rows, chunk, widest = [], [], 0
+    aligned = {}
     for m in mlist:
+        poly = _aligned_measure(m)
+        if poly:
+            if chunk:
+                rows.append(chunk)
+                chunk, widest = [], 0
+            aligned[id(m)] = poly
+            rows.append([m])
+            continue
         # A4 has about 703 CSS pixels inside the margins. Keep room for measure numbers.
         width = sum(19 + 13*n.get('right', 0) + 5*bool(n.get('acc')) + 4*n.get('dots', 0)
                     for n in m['notes'])
@@ -487,7 +569,7 @@ def build_html(doc: dict, title: str = '', subtitle: str = '',
         # 一行 = 一个 .bar，内含多个（小节号 + 小节内容），各小节平分行宽
         inner = []
         for k, m in enumerate(chunk):
-            cells = ''.join(_note_html(n) for n in m.get('notes') or [])
+            cells = aligned.get(id(m)) or ''.join(_note_html(n) for n in m.get('notes') or [])
             if not cells:
                 cells = '<div class="cell" style="flex:1 1 0;">&nbsp;</div>'
             cls = 'meas last' if k == len(chunk) - 1 else 'meas'
@@ -621,8 +703,10 @@ def musicxml_to_jianpu_pdf(xml: str, pdf_path: str, title: str,
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
-    n_note = sum(1 for m in doc['measures'] for n in m['notes'] if not n.get('is_rest'))
-    n_lyr = sum(1 for m in doc['measures'] for n in m['notes'] if n.get('lyric'))
+    events = [p for m in doc['measures'] for lane in m['voices'].values()
+              for n in lane for p in (n, *n.get('stack', []))]
+    n_note = sum(not n.get('is_rest') for n in events)
+    n_lyr = sum(bool(n.get('lyric')) for n in events)
     return {
         'measures': n_meas,
         'notes': n_note,
