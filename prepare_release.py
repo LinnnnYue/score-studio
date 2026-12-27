@@ -37,8 +37,9 @@ def prepare():
                  "docs/THIRD_PARTY.md", "python_dist/LICENSE.txt"):
         if not (ROOT / file).is_file():
             raise FileNotFoundError(file)
-    subprocess.run([python / "python.exe", "-B", "-c",
-                    "import fitz, PIL, numpy, ddddocr, rapidocr_onnxruntime"], check=True)
+    # Validate native imports in the staged runtime after adding the app-local CRT.
+    if not (python / "python.exe").is_file():
+        raise FileNotFoundError(python / "python.exe")
     version = subprocess.check_output([ENGINE / "node.exe", "-v"], text=True).strip()
     if version != "v22.22.2":
         raise ValueError("需要 Node.js v22.22.2 x64 及其对应的许可证")
@@ -66,7 +67,9 @@ def prepare():
     copy_app_crt(py)
     subprocess.run([py / "python.exe", "-B", "-c",
                     "import fitz, PIL, numpy, ddddocr, rapidocr_onnxruntime"], check=True)
-    subprocess.run([web / "node.exe", "-e", "require('puppeteer-core')"], cwd=web, check=True)
+    subprocess.run([web / "node.exe", "--input-type=module", "-e",
+                    "import p from 'puppeteer-core'; if(typeof p.launch !== 'function')process.exit(42)"],
+                   cwd=web, check=True, timeout=90)
 
 
 if __name__ == "__main__":

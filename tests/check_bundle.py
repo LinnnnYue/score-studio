@@ -24,6 +24,10 @@ COMMON_TOP = (*SCRIPTS, THIRD_PARTY, EXE)
 REQUIRED = (
     *COMMON_TOP,
     "python_dist/python.exe",
+    "python_dist/msvcp140.dll",
+    "python_dist/msvcp140_1.dll",
+    "python_dist/vcruntime140.dll",
+    "python_dist/vcruntime140_1.dll",
     "ccmz-engine/node.exe",
     "ccmz-engine/node_modules/puppeteer-core/package.json",
     "ccmz-engine/LICENSE.txt",

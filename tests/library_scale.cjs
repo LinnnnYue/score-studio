@@ -75,6 +75,31 @@ server.listen(0,'127.0.0.1',async()=>{
      return last.bottom<=grid.bottom+1 && last.top>=grid.top;
    }));
  }
+ // Keep a score in the middle of the library focused while changing screen geometry.
+ await p.evaluate(()=>{
+   const card = document.querySelectorAll('.card')[434];
+   card.scrollIntoView({block:'center'});
+   card.querySelector('.lib-open').focus({preventScroll:true});
+ });
+ await tick();
+ for (const [width,height,deviceScaleFactor] of [
+   [1512,870,1], [620,340,2], [910,610,1.25], [763,461,1.75], [1140,724,1.5], [1020,680,1]
+ ]) {
+   await p.setViewport({width,height,deviceScaleFactor});
+   await tick();
+   const result=await p.evaluate(()=>{
+     const grid = document.querySelector('#libGrid');
+     const box = grid.getBoundingClientRect();
+     const card = document.activeElement.closest('.card');
+     const control = document.querySelector('#libDensity').getBoundingClientRect();
+     return {name:card?.dataset.name, visible:!!card &&
+       card.getBoundingClientRect().top<box.bottom && card.getBoundingClientRect().bottom>box.top,
+       widthOK:grid.scrollWidth<=grid.clientWidth+1, controls:control.right<=innerWidth};
+   });
+   assert.equal(result.name, '钢琴/练习 435.pdf');
+   assert.ok(result.visible && result.widthOK && result.controls, JSON.stringify(result));
+ }
+ console.log('PASS focused score across 6 display transitions');
  assert.deepEqual(errors,[]);
  console.log('PASS 888 records, 5 scale factors, 3 cover sizes');
  } catch(e){console.error(e);process.exitCode=1} finally{await browser?.close();server.close();}

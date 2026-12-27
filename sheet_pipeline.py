@@ -4230,6 +4230,54 @@ def _env_item(iid, name, status, detail, fixable=False, fix_label="",
             'url': url, 'installable': installable}
 
 
+def _web_runtime_check(script):
+    """Probe the same ESM entry point as the bundled helpers without opening a browser."""
+    started = time.monotonic()
+    attempts = 0
+
+    def result(status, code, detail):
+        item = _env_item('ccmz_engine', '网页辅助组件', status, detail)
+        item.update(code=code, attempts=attempts, elapsed_ms=round((time.monotonic()-started)*1000))
+        return item
+
+    if not script or not Path(script).is_file():
+        return result('bad', 'engine_missing', '缺少 ccmz2pdf.mjs，请完整解压或重新安装。')
+    engine = Path(script).resolve().parent
+    node = engine / 'node.exe'
+    for relative, code in [('node.exe', 'node_missing'), ('ktvc8_fetch.mjs', 'helper_missing'),
+                           ('node_modules/puppeteer-core/package.json', 'package_missing')]:
+        if not (engine / relative).is_file():
+            return result('bad', code, f'缺少 {relative}，请检查解压目录。')
+    # Do not inherit a developer machine's global module hooks or preload scripts.
+    env = {k: v for k, v in os.environ.items() if k.upper() not in
+           {'NODE_PATH', 'NODE_OPTIONS', 'NODE_COMPILE_CACHE', 'SCORE_KTVC8_COOKIE'}}
+    probe = """import puppeteer from 'puppeteer-core';
+if (typeof puppeteer.launch !== 'function') process.exit(42);
+process.stdout.write('SCORE_WEB_OK');"""
+    # A cold extraction on a slower disk can exceed the original 12 s limit.
+    for attempts, seconds in enumerate((20, 60), 1):
+        try:
+            proc = subprocess.run([str(node), '--input-type=module', '-e', probe],
+                                  cwd=engine, timeout=seconds, capture_output=True, env=env,
+                                  creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        except subprocess.TimeoutExpired:
+            if attempts == 1:
+                continue
+            return result('warn', 'probe_timeout', '两次检测均超时。可继续本地整理，稍后请重新检测。')
+        except PermissionError:
+            return result('bad', 'node_denied', '系统拒绝启动内置 Node.js，请检查文件权限。')
+        except OSError as exc:
+            return result('bad', 'node_start', f'内置 Node.js 无法启动，系统错误码 {getattr(exc, "winerror", exc.errno)}。')
+        if proc.returncode == 0 and proc.stdout.strip() == b'SCORE_WEB_OK':
+            detail = '内置 Node.js 和网页依赖可用'
+            return result('ok', 'ready', detail + ('（重试后通过）' if attempts > 1 else ''))
+        if b'ERR_MODULE_NOT_FOUND' in proc.stderr or b'MODULE_NOT_FOUND' in proc.stderr:
+            return result('bad', 'dependency_missing', '网页依赖不完整，请重新解压完整安装包。')
+        if proc.returncode == 42:
+            return result('bad', 'api_mismatch', '网页组件版本不匹配，请勿混用不同版本的文件。')
+        return result('bad', 'probe_failed', f'网页组件加载失败，退出码 {proc.returncode}。请检查程序文件。')
+
+
 def env_doctor() -> dict:
     """体检当前运行环境 → {ok, need, items:[...]}。
 
@@ -4305,22 +4353,7 @@ def env_doctor() -> dict:
                                '简谱打印和指法表需要浏览器，本地图片与 PDF 不受影响。',
                                action='open_url', url=ENV_EDGE_DOWNLOAD))
 
-    # ⑤ 虫虫钢琴渲染引擎（随安装包分发）
-    eng = _find_ccmz_engine()
-    engine = Path(eng).parent if eng else None
-    try:
-        if not engine or not (engine / 'ktvc8_fetch.mjs').is_file():
-            raise FileNotFoundError
-        node = engine / 'node.exe'
-        if not (engine / 'node_modules/puppeteer-core/package.json').is_file():
-            raise FileNotFoundError
-        subprocess.run([str(node), '-e', "require('puppeteer-core')"], cwd=engine,
-                       timeout=12, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        items.append(_env_item('ccmz_engine', '网页辅助组件', 'ok', '内置 Node.js 与网页依赖加载正常'))
-    except (OSError, subprocess.SubprocessError):
-        items.append(_env_item('ccmz_engine', '网页辅助组件', 'bad',
-                               '内置 Node.js 或网页依赖不可用，请完整解压或重新安装。'))
+    items.append(_web_runtime_check(_find_ccmz_engine()))
 
     need = [i for i in items if i['status'] != 'ok']
     return {'ok': not need, 'need': len(need), 'items': items,

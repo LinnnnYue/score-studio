@@ -867,6 +867,10 @@ fn apply_rounded_corners<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
             use windows::Win32::Foundation::RECT;
             use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
             use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+            if window.is_maximized().unwrap_or(false) {
+                SetWindowRgn(hwnd, None, true);
+                return;
+            }
             let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             if GetClientRect(hwnd, &mut rect).is_ok() {
                 let w = rect.right - rect.left;
@@ -888,23 +892,52 @@ async fn directory_available(dir: String) -> bool {
         .await.unwrap_or(false)
 }
 
+// Work-area coordinates may be negative on a display to the left or above the primary.
+#[cfg(any(target_os = "windows", test))]
+fn fit_axis(pos: i32, size: u32, origin: i32, available: u32) -> (i32, u32) {
+    let fitted = size.min(available);
+    let last = origin.saturating_add((available - fitted).min(i32::MAX as u32) as i32);
+    (pos.clamp(origin, last), fitted)
+}
+
 #[cfg(target_os = "windows")]
 fn fit_work_area<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
-    if window.is_maximized().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+    if window.is_maximized().unwrap_or(false) || window.is_minimized().unwrap_or(false)
+        || window.is_fullscreen().unwrap_or(false) {
         return;
     }
-    let (Ok(Some(monitor)), Ok(size)) = (window.current_monitor(), window.outer_size()) else {
-        return;
-    };
+    let Some(monitor) = window.current_monitor().ok().flatten()
+        .or_else(|| window.primary_monitor().ok().flatten()) else { return };
+    let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) else { return };
     let area = monitor.work_area();
-    let width = size.width.min(area.size.width);
-    let height = size.height.min(area.size.height);
-    if size.width > width || size.height > height {
+    if area.size.width == 0 || area.size.height == 0 || size.width == 0 || size.height == 0 {
+        return;
+    }
+    let scale = monitor.scale_factor();
+    let min_w = ((620.0 * scale).round() as u32).min(area.size.width);
+    let min_h = ((340.0 * scale).round() as u32).min(area.size.height);
+    let (x, width) = fit_axis(pos.x, size.width.max(min_w), area.position.x, area.size.width);
+    let (y, height) = fit_axis(pos.y, size.height.max(min_h), area.position.y, area.size.height);
+    let _ = window.set_min_size(Some(tauri::PhysicalSize::new(min_w, min_h)));
+    if (width, height) != (size.width, size.height) {
         let _ = window.set_size(tauri::PhysicalSize::new(width, height));
-        let _ = window.set_position(tauri::PhysicalPosition::new(
-            area.position.x + ((area.size.width - width) / 2) as i32,
-            area.position.y + ((area.size.height - height) / 2) as i32,
-        ));
+    }
+    if (x, y) != (pos.x, pos.y) {
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::fit_axis;
+
+    #[test]
+    fn negative_origin_and_reserved_space() {
+        assert_eq!(fit_axis(-1800, 1000, -1920, 1920), (-1800, 1000));
+        assert_eq!(fit_axis(-300, 1000, -1920, 1920), (-1000, 1000));
+        assert_eq!(fit_axis(-2500, 1400, -1280, 1280), (-1280, 1280));
+        assert_eq!(fit_axis(-220, 800, 40, 1000), (40, 800));
+        assert_eq!(fit_axis(600, 800, 40, 1000), (240, 800));
     }
 }
 
@@ -921,7 +954,8 @@ fn startup_error(message: &str) {
 fn diagnose_bundle(root: &std::path::Path) -> serde_json::Value {
     let python = root.join("python_dist/python.exe");
     let pipeline = root.join("sheet_pipeline.py");
-    let missing: Vec<_> = ["sheet_pipeline.py", "library_ops.py", "jianpu_render.py",
+    let missing: Vec<_> = ["python_dist/msvcp140.dll", "python_dist/msvcp140_1.dll",
+        "python_dist/vcruntime140.dll", "python_dist/vcruntime140_1.dll", "sheet_pipeline.py", "library_ops.py", "jianpu_render.py",
         "chord_diagram.py", "python_dist/python.exe", "ccmz-engine/node.exe",
         "ccmz-engine/ktvc8_fetch.mjs", "ccmz-engine/node_modules/puppeteer-core/package.json"]
         .into_iter().filter(|file| !root.join(file).is_file()).collect();
@@ -933,10 +967,17 @@ fn diagnose_bundle(root: &std::path::Path) -> serde_json::Value {
         .filter(|(status, _, _)| status.success())
         .and_then(|(_, out, _)| serde_json::from_str::<serde_json::Value>(out.lines().last()?).ok());
     let mut checks = serde_json::Map::new();
+    let mut web_probe = serde_json::Value::Null;
     if let Some(items) = report.as_ref().and_then(|v| v["items"].as_array()) {
         for item in items {
             if let Some(id) = item["id"].as_str() {
                 checks.insert(id.to_owned(), item["status"].clone());
+                if id == "ccmz_engine" {
+                    web_probe = serde_json::json!({
+                        "code":item["code"], "attempts":item["attempts"],
+                        "elapsed_ms":item["elapsed_ms"], "detail":item["detail"]
+                    });
+                }
             }
         }
     }
@@ -944,7 +985,7 @@ fn diagnose_bundle(root: &std::path::Path) -> serde_json::Value {
     let ok = missing.is_empty() && webview.is_some()
         && ["python", "ccmz_engine"].iter().all(|id| checks.get(*id).is_some_and(|s| s == "ok"));
     serde_json::json!({"ok":ok,"version":env!("CARGO_PKG_VERSION"),"missing":missing,
-                       "webview2":webview,"checks":checks})
+                       "webview2":webview,"checks":checks,"web_probe":web_probe})
 }
 
 fn main() {
@@ -988,10 +1029,26 @@ fn main() {
             if let Some(window) = app.get_webview_window("main") {
                 fit_work_area(&window);
                 apply_rounded_corners(&window);
+                // Coalesce move/scale messages. The final physical size is delivered after the
+                // DPI event. Do not move the window back while it crosses a monitor boundary.
+                let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    while rx.recv().is_ok() {
+                        while rx.recv_timeout(std::time::Duration::from_millis(350)).is_ok() {}
+                        let Some(window) = handle.get_webview_window("main") else { break };
+                        let target = window.clone();
+                        let _ = window.run_on_main_thread(move || {
+                            fit_work_area(&target);
+                            apply_rounded_corners(&target);
+                        });
+                    }
+                });
                 let window_for_events = window.clone();
                 let _ = window.on_window_event(move |event| {
-                    if matches!(event, tauri::WindowEvent::ScaleFactorChanged { .. }) {
-                        fit_work_area(&window_for_events);
+                    if matches!(event, tauri::WindowEvent::ScaleFactorChanged { .. }
+                        | tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Focused(true)) {
+                        let _ = tx.try_send(());
                     }
                     if matches!(event, tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }) {
                         apply_rounded_corners(&window_for_events);
