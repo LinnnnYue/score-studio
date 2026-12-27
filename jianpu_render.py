@@ -131,23 +131,20 @@ def pitch_to_degree(step: str, alter: float, octave: int, fifths: int):
 
     八度偏移以「主音落在 MIDI 60-71 区间」的那个 do 为 0 基准。
     """
-    midi = (int(octave) + 1) * 12 + _SEMI.get(step.upper(), 0) + int(round(float(alter or 0)))
-    tonic_pc = _FIFTHS_TONIC.get(int(fifths), 0)
-    base = 60 + ((tonic_pc - 60) % 12)          # 该调 do 的 MIDI（落在 60..71）
-    rel = midi - base
-    oct_shift = rel // 12
-    pc_rel = rel % 12
-
-    if pc_rel in _PC_NATURAL:
-        deg, acc = _PC_NATURAL[pc_rel]
-    elif pc_rel in _PC_ALTERED:
-        deg, acc = _PC_ALTERED[pc_rel]
-        # 原始 alter 为负（降号）且该位置存在等价的降号写法时，改用降号更符合习惯
-        if (alter or 0) < 0 and pc_rel in _PC_ALTERED_FLAT:
-            deg, acc = _PC_ALTERED_FLAT[pc_rel]
-    else:
-        deg, acc = 1, ''
-    return deg, acc, int(oct_shift)
+    # Derive the degree from the written letter before comparing semitones.
+    # This keeps e.g. a lowered second distinct from a raised first.
+    letters = 'CDEFGAB'
+    tonic = fifths_to_key_name(fifths)[-1]
+    tonic_pc = _FIFTHS_TONIC[int(fifths)]
+    tonic_octave = 5 if fifths == -7 else 4  # C-flat 5 sounds as B4.
+    written = 7 * (octave - tonic_octave) + letters.index(step.upper()) - letters.index(tonic)
+    shift, degree = divmod(written, 7)
+    relative = 12 * (octave - 4) + _SEMI[step.upper()] + alter - tonic_pc
+    delta = relative - (12 * shift + _SEMI[letters[degree]])
+    accidental = {-2: '♭♭', -1: 'b', 0: '', 1: '#', 2: '♯♯'}.get(delta)
+    if accidental is None:
+        raise ValueError('变音超出简谱可准确表示的范围，请用五线谱核对。')
+    return degree + 1, accidental, shift
 
 
 # ---------------------------------------------------------------------------
@@ -198,7 +195,7 @@ def _timed_cells(note):
         if split <= 0 or split >= value:
             raise
         first = dict(note, beats=split, written=split, tie_start=not note['is_rest'])
-        second = dict(note, beats=value-split, written=value-split, lyric='', tie_stop=not note['is_rest'])
+        second = dict(note, beats=value-split, written=value-split, lyric='', verses={}, tie_stop=not note['is_rest'])
         return _timed_cells(first) + _timed_cells(second)
     return [dict(note, right=marks[0], under=marks[1], dots=marks[2])]
 
@@ -221,6 +218,38 @@ def _voice_cells(entries, number):
     return cells, end
 
 
+def _annotate_voice(cells, warnings):
+    """Keep the same lyric row for each verse and label complete tuplets just once."""
+    keys = {key for n in cells for key in n.get('verses', {})}
+    order = sorted(keys, key=lambda key: (not key.isdecimal(), int(key) if key.isdecimal() else key))
+    for n in cells:
+        if order:
+            n['lyric_rows'] = [n.get('verses', {}).get(key, '') for key in order]
+    i = 0
+    while i < len(cells):
+        n = cells[i]
+        count = n.get('tuplet', 0)
+        if not count:
+            i += 1
+            continue
+        group = cells[i:i+count]
+        if len(group) == count and all(
+                x.get('tuplet') == count and x.get('normal') == n.get('normal')
+                and x.get('written') == n.get('written') for x in group):
+            for index, cell in enumerate(group):
+                cell['tuplet_position'] = index
+            i += count
+        else:
+            warnings.add('不完整或混合时值连音组已逐音标注，请对照原谱')
+            i += 1
+
+
+def _cell_width(n):
+    pitches = [n, *n.get('stack', [])]
+    return max(19 + 13*p.get('right', 0) + 6*len(p.get('acc', '')) +
+               4*p.get('dots', 0) + 4*bool(p.get('tuplet')) for p in pitches)
+
+
 def _aligned_measure(measure):
     """Lay out voices on shared onset columns, without respacing each row separately."""
     lanes = measure.get('voices') or {measure.get('voice', '1'): measure['notes']}
@@ -232,8 +261,7 @@ def _aligned_measure(measure):
     widths = {t: 20 for t in times}
     for notes in lanes.values():
         for n in notes:
-            widths[n['onset']] = max(widths[n['onset']], 20 + 13*n.get('right',0) +
-                                     6*bool(n.get('acc')) + 4*n.get('dots',0))
+            widths[n['onset']] = max(widths[n['onset']], _cell_width(n))
     if sum(widths.values()) > 595:
         raise ValueError(f"第 {measure['number']} 小节多声部过密，无法清晰对齐，请使用五线谱。")
     end = max(round(n['onset'] + n['beats'], 8) for notes in lanes.values() for n in notes)
@@ -295,6 +323,7 @@ def parse_musicxml(xml: str) -> dict:
             if item.tag != 'note':
                 continue
             if item.find('grace') is not None:
+                chord_base = None
                 warnings.add('略过装饰音')
                 continue
             actual = int(item.findtext('time-modification/actual-notes', '1'))
@@ -331,12 +360,18 @@ def parse_musicxml(xml: str) -> dict:
                     raise ValueError(f'第 {number} 小节含非标准音高，请使用五线谱。')
                 pitch = pitch_to_degree(step, alter, int(item.findtext('pitch/octave')), fifths)
             ties = {t.get('type') for t in item.findall('tie') + item.findall('notations/tied')}
-            lyric = ''.join(t.text or '' for t in item.findall('lyric[1]/text'))
+            verses = {}
+            for idx, verse in enumerate(item.findall('lyric'), 1):
+                value = strip_lyric_prefix(''.join(t.text or '' for t in verse.findall('text')))
+                if value:
+                    key = verse.get('number') or str(idx)
+                    verses[key] = verses.get(key, '') + value
+            lyric = next(iter(verses.values()), '')
             note = dict(deg=pitch[0], acc=pitch[1], oct=pitch[2], is_rest=rest,
                         beats=float(span), written=float(span * actual / normal),
                         tuplet=actual if actual != normal else 0,
                         tie_start=bool(ties & {'start','continue'}), tie_stop=bool(ties & {'stop','continue'}),
-                        lyric=strip_lyric_prefix(lyric))
+                        lyric=lyric, verses=verses, normal=normal)
             if stacked:
                 if not chord_base or chord_base[0] != voice or chord_base[1] != span or rest or chord_base[2]['is_rest']:
                     raise ValueError(f'第 {number} 小节的叠音跨声部或时值不一致，请使用五线谱。')
@@ -355,6 +390,7 @@ def parse_musicxml(xml: str) -> dict:
         lanes, lengths = {}, []
         for v in order:
             lanes[v], length = _voice_cells(voices[v], number)
+            _annotate_voice(lanes[v], warnings)
             lengths.append(length)
         pitched = [v for v in order if any(not n['is_rest'] for n in lanes[v])]
         voice = next(iter(pitched or order))
@@ -452,7 +488,12 @@ body {
 .cell .tie-out, .cell .tie-in { position:absolute; top:-1px; height:8px; width:50%; border-top:1px solid; }
 .tie-out { left:50%; border-radius:100% 0 0 0; }
 .tie-in { right:50%; border-radius:0 100% 0 0; }
-.cell .tuplet { position:absolute; top:-11px; font-size:9px; }
+.cell .tuplet-line { position:absolute; top:-6px; left:0; right:0; height:4px; border-top:1px solid; }
+.cell .tuplet-line.first { left:20%; border-left:1px solid; }
+.cell .tuplet-line.last { right:20%; border-right:1px solid; }
+.cell .tuplet { position:absolute; top:-12px; left:50%; transform:translateX(-50%);
+  font-size:9px; background:white; padding:0 2px; }
+.cell .tuplet.even { left:0; }
 .sys { padding-top:8px; }
 .cell .lyr { height:auto; min-height:14px; white-space:normal; overflow-wrap:anywhere; max-width:100%; text-align:center; }
 .cell .mid { height:32px; }
@@ -503,7 +544,17 @@ def _note_html(n: dict) -> str:
     if n.get('tie_stop'):
         marks += '<i class="tie-in"></i>'
     if n.get('tuplet'):
-        marks += f'<small class="tuplet">{int(n["tuplet"])}</small>'
+        count, pos = int(n['tuplet']), n.get('tuplet_position')
+        if pos is None:
+            marks += f'<small class="tuplet">{count}</small>'
+        else:
+            edge = ' first' if pos == 0 else ' last' if pos == count - 1 else ''
+            marks += f'<i class="tuplet-line{edge}"></i>'
+            if pos == count // 2:
+                center = ' even' if count % 2 == 0 else ''
+                marks += f'<small class="tuplet{center}">{count}</small>'
+    lines = n.get('lyric_rows') or list(n.get('verses', {}).values()) or [n.get('lyric') or '']
+    lyric_html = '<br>'.join(_esc(t) or ('&nbsp;' if len(lines) > 1 else '') for t in lines)
 
     acc_html = f'<span class="acc">{_esc(acc)}</span>' if acc else ''
 
@@ -511,13 +562,14 @@ def _note_html(n: dict) -> str:
     # 按 0.5 次方压缩后 十六分:四分 ≈ 1:2，既区分时值又保证可读）
     beats = float(n.get('beats') or 1.0)
     grow = max(0.45, beats ** 0.5)
+    minimum = _cell_width(n)
 
-    return (f'<div class="cell" style="flex:{grow:.2f} 1 0;">'
+    return (f'<div class="cell" style="flex:{grow:.2f} 1 0;min-width:{minimum}px">'
             f'{marks}<div class="dots-up">{dots_up}</div>'
             f'<div class="mid"><span class="num">{acc_html}{body}'
             f'{dot_html}{under_html}{right_html}</span></div>'
             f'<div class="dots-dn">{dots_dn}</div>'
-            f'<div class="lyr">{_esc(n.get("lyric") or "")}</div>'
+            f'<div class="lyr">{lyric_html}</div>'
             f'</div>')
 
 
@@ -551,8 +603,7 @@ def build_html(doc: dict, title: str = '', subtitle: str = '',
             rows.append([m])
             continue
         # A4 has about 703 CSS pixels inside the margins. Keep room for measure numbers.
-        width = sum(19 + 13*n.get('right', 0) + 5*bool(n.get('acc')) + 4*n.get('dots', 0)
-                    for n in m['notes'])
+        width = sum(_cell_width(n) for n in m['notes'])
         if width > 650:
             raise ValueError(f"第 {m['number']} 小节过密，无法在一行内清晰显示，请改用五线谱。")
         if chunk and (m.get('change') or m.get('rehearsal') or len(chunk) >= measures_per_system
@@ -706,7 +757,7 @@ def musicxml_to_jianpu_pdf(xml: str, pdf_path: str, title: str,
     events = [p for m in doc['measures'] for lane in m['voices'].values()
               for n in lane for p in (n, *n.get('stack', []))]
     n_note = sum(not n.get('is_rest') for n in events)
-    n_lyr = sum(bool(n.get('lyric')) for n in events)
+    n_lyr = sum(len(n.get('verses', {})) for n in events)
     return {
         'measures': n_meas,
         'notes': n_note,

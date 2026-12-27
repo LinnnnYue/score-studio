@@ -679,3 +679,13 @@ body.tauri .win, body.appmode .win {
   #libGrid .cap .a, #libGrid .lib-folder { margin-top: 2px; }
   #libGrid .meta-row { padding-top: 3px; font-size: 10px; }
 }
+
+.env-row .env-note { white-space: normal; overflow-wrap: anywhere; line-height: 1.55; }
+.env-row .env-name, .env-row .env-dot { flex-shrink: 0; }
+@media (max-width: 645px), (max-height: 370px) {
+  .lib-views { gap: 1px; }
+  .lib-views button { font-size: 11px; padding: 4px; }
+  .lib-views #libCount { font-size: 10px; }
+  .statusbar > :last-child { display: none; }
+  .lib-body { inset-inline: 9px; }
+}

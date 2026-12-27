@@ -1286,20 +1286,36 @@ try {
   if (Object.hasOwn(coverSizes, value)) coverSize = value;
 } catch (_) {}
 
+let restoringCover = false;
 function rememberCover() {
-  const first = coverGrid.firstElementChild;
-  if (!first?.classList.contains('card')) return;
-  const style = getComputedStyle(coverGrid);
-  const columns = Math.max(1, style.gridTemplateColumns.split(' ').length);
-  const row = Math.floor(coverGrid.scrollTop / Math.max(1, first.offsetHeight + parseFloat(style.rowGap)));
-  const anchor = coverGrid.children[Math.min(coverGrid.children.length - 1, row * columns)];
-  scrollAnchor = anchor || null;
+  if (restoringCover || !coverGrid.clientWidth) return;
+  const children = coverGrid.children;
+  if (!children[0]?.classList.contains('card')) return;
+  // Row heights can differ for long metadata. Locate the first visible row by geometry.
+  let lo = 0, hi = children.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const card = children[mid];
+    if (card.offsetTop + card.offsetHeight <= coverGrid.scrollTop) lo = mid + 1;
+    else hi = mid;
+  }
+  const focused = document.activeElement?.closest?.('.card');
+  const visible = focused && coverGrid.contains(focused) &&
+    focused.offsetTop + focused.offsetHeight > coverGrid.scrollTop &&
+    focused.offsetTop < coverGrid.scrollTop + coverGrid.clientHeight;
+  const card = visible ? focused : children[lo];
+  if (card) scrollAnchor = { card, offset: (coverGrid.scrollTop - card.offsetTop) / card.offsetHeight };
 }
 
 function restoreCover() {
-  if (scrollAnchor && coverGrid.contains(scrollAnchor)) {
-    coverGrid.scrollTop = scrollAnchor.offsetTop - coverGrid.firstElementChild.offsetTop;
+  if (!scrollAnchor || !coverGrid.contains(scrollAnchor.card) || !coverGrid.clientWidth) return;
+  const { card, offset } = scrollAnchor;
+  restoringCover = true;
+  coverGrid.scrollTop = card.offsetTop + Math.round(offset * card.offsetHeight);
+  if (card.contains(document.activeElement)) {
+    document.activeElement.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
+  requestAnimationFrame(() => { restoringCover = false; });
 }
 
 function sizeCovers() {
@@ -1323,6 +1339,8 @@ if (typeof ResizeObserver !== 'undefined') {
   new ResizeObserver(() => {
     if (coverGrid.clientWidth) restoreCover();
   }).observe(coverGrid);
+  coverGrid.addEventListener('focusin', rememberCover);
+  window.addEventListener('resize', restoreCover);
 }
 coverGrid.addEventListener('keydown', e => {
   if (!e.target.classList.contains('lib-open')) return;
@@ -1755,6 +1773,8 @@ $('applyBtn').addEventListener('click', async () => {
 // （如插件装错位置就搬正），补不了的给下载入口，绝不让用户面对术语。
 
 function envRowHtml(it) {
+  const timing = it.id === 'ccmz_engine' && it.attempts
+    ? ' · ' + it.attempts + ' 次检测，共 ' + (it.elapsed_ms / 1000).toFixed(1) + ' 秒' : '';
   const cls = it.status === 'ok' ? 'ok' : (it.status === 'warn' ? 'warn' : 'bad');
   let act = '';
   if (it.fixable) {
@@ -1768,7 +1788,7 @@ function envRowHtml(it) {
   return `<div class="env-row">
       <span class="env-dot ${cls}"></span>
       <span class="env-name">${esc(it.name)}</span>
-      <span class="env-note" title="${esc(it.detail)}">${esc(it.detail)}</span>
+      <span class="env-note" title="${esc(it.detail + timing)}">${esc(it.detail + timing)}</span>
       <span class="env-act">${act}</span>
     </div>`;
 }
@@ -1821,6 +1841,7 @@ let envData = null;
 
 async function envCheck(showGuide) {
   const list = $('envList');
+  if (list && IS_TAURI) list.innerHTML = '<div class="env-empty">正在验证本地导出和网页依赖，首次加载可能需要一些时间…</div>';
   if (!IS_TAURI) {
     if (list) list.innerHTML = '<div class="env-empty">浏览器预览模式不做环境检测</div>';
     return null;
@@ -1837,7 +1858,7 @@ async function envCheck(showGuide) {
       : `<div class="env-empty">检测未返回数据${envData.error ? '：' + esc(envData.error) : ''}</div>`;
   }
   if (showGuide && (!items.length || !envData.ok)) {
-    const issues = items.filter(i => i.status !== 'ok').map(i => i.id).sort().join(',');
+    const issues = items.filter(i => i.status !== 'ok').map(i => i.code || i.id).sort().join(',');
     if (!items.length || localStorage.getItem('ss_env_checked') !== issues) renderEnvGuide();
     if (items.length) localStorage.setItem('ss_env_checked', issues);
   } else if (envData.ok) {
