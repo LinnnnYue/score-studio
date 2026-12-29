@@ -209,6 +209,66 @@ struct RunErr {
 /// 子进程超时阈值（看门狗）：网络半开 / 畸形输入 / 引擎挂起时，超时即 kill。
 const PROC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+fn command_timeout(cmd: &Command) -> std::time::Duration {
+    if cmd.get_args().any(|arg| arg == "--env-autoinstall") {
+        std::time::Duration::from_secs(1800)
+    } else if cmd.get_args().any(|arg| arg == "--env-doctor") {
+        // A cold start imports native PDF libraries and checks the registry in addition
+        // to running the two bounded Node probes (20 s and 60 s).
+        std::time::Duration::from_secs(240)
+    } else {
+        PROC_TIMEOUT
+    }
+}
+
+fn doctor_failure(code: &str, message: &str) -> serde_json::Value {
+    serde_json::json!({"ok":false,"need":1,"items":[],"error":message,"error_code":code})
+}
+
+fn parse_doctor_output(stdout: &str) -> serde_json::Value {
+    stdout.lines().rev().find_map(|line| {
+        serde_json::from_str::<serde_json::Value>(line).ok()
+            .filter(|data| data["items"].as_array().is_some_and(|items| !items.is_empty()))
+    }).unwrap_or_else(|| doctor_failure("invalid_output", "体检未返回有效结果，请检查程序与脚本版本是否一致。"))
+}
+
+fn collect_doctor(cmd: &mut Command) -> serde_json::Value {
+    let start = std::time::Instant::now();
+    let mut report = match run_child_timeout(cmd, None) {
+        Ok((status, stdout, _)) if status.success() => parse_doctor_output(&stdout),
+        Ok((status, _, _)) => doctor_failure("process_exit", &format!("体检进程异常退出（{}），请检查内置运行库。", status)),
+        Err(e) if e.code == -2 => doctor_failure("doctor_timeout", "整体体检超过 240 秒，无法确认组件状态，请稍后重试。"),
+        Err(e) if e.code == 9009 => doctor_failure("start_failed", "无法启动内置 Python，请完整解压或重新安装。"),
+        Err(_) => doctor_failure("process_error", "体检进程异常，请稍后重试。"),
+    };
+    report["elapsed_ms"] = serde_json::json!(start.elapsed().as_millis() as u64);
+    report
+}
+
+#[cfg(test)]
+mod doctor_tests {
+    use super::*;
+
+    #[test]
+    fn timeouts_are_scoped_to_each_command() {
+        let mut cmd = Command::new("python");
+        assert_eq!(command_timeout(cmd.arg("meta")), PROC_TIMEOUT);
+        assert_eq!(command_timeout(Command::new("python").arg("--env-doctor")).as_secs(), 240);
+        assert_eq!(command_timeout(Command::new("python").arg("--env-autoinstall")).as_secs(), 1800);
+    }
+
+    #[test]
+    fn tolerate_trailing_output_without_faking_success() {
+        let line = r#"{"items":[{"id":"python","status":"ok"}]}"#;
+        let data = parse_doctor_output(&format!("log\n{}\nwarning\n", line));
+        assert_eq!(data["items"][0]["status"], "ok");
+        assert_eq!(parse_doctor_output("{}")["error_code"], "invalid_output");
+        let missing = collect_doctor(&mut Command::new("scorestudio-test-nonexistent-19.exe"));
+        assert_eq!(missing["error_code"], "start_failed");
+        assert_eq!(missing["ok"], false);
+    }
+}
+
 /// spawn（不吞 stdout/stderr，供上层流式逐行扫描，如验证码弹窗事件推送）。
 fn run_child_stream(cmd: &mut Command, _app: &tauri::AppHandle) -> Result<Child, RunErr> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
@@ -232,11 +292,7 @@ fn run_child_timeout(
     cmd: &mut Command,
     input: Option<&str>,
 ) -> Result<(std::process::ExitStatus, String, String), RunErr> {
-    let timeout = if cmd.get_args().any(|arg| arg == "--env-autoinstall") {
-        std::time::Duration::from_secs(1800)
-    } else {
-        PROC_TIMEOUT
-    };
+    let timeout = command_timeout(cmd);
     let mut child: Child = cmd
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -764,14 +820,16 @@ async fn env_doctor(app: tauri::AppHandle) -> String {
             return serde_json::json!({"ok":false,"items":[],"error":"缺少处理脚本，请完整解压便携包或重新安装。"}).to_string();
         }
         let python = resolve_python(&app);
-        let out = run_python_json(&app, &script, &["--env-doctor"]);
-        let mut data = out.lines().last()
-            .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|v| v["items"].is_array())
-            .unwrap_or_else(|| serde_json::json!({
-                "ok":false, "need":1, "items":[],
-                "error":"处理运行时无法启动。请完整解压或重新安装，检查 python_dist 目录及 Microsoft Visual C++ 2015–2022 x64 运行库。"
-            }));
+        let mut cmd = Command::new(&python);
+        if python == "py" {
+            cmd.arg("-3");
+        }
+        cmd.args(["-B", "-X", "utf8"]).arg(&script).arg("--env-doctor");
+        hide_console(&mut cmd);
+        let mut data = collect_doctor(&mut cmd);
+        if data.get("error_code").is_some() {
+            return data.to_string();
+        }
         if let Some(items) = data["items"].as_array_mut() {
             let dir = std::path::Path::new(&script).parent().unwrap_or(std::path::Path::new("."));
             for file in ["library_ops.py", "chord_diagram.py", "jianpu_render.py"] {
@@ -963,12 +1021,10 @@ fn diagnose_bundle(root: &std::path::Path) -> serde_json::Value {
     cmd.args(["-B", "-X", "utf8"]).arg(pipeline).arg("--env-doctor")
         .current_dir(root).env_remove("SCORE_CCMZ_ENGINE").env_remove("SCORE_KTVC8_COOKIE");
     hide_console(&mut cmd);
-    let report = run_child_timeout(&mut cmd, None).ok()
-        .filter(|(status, _, _)| status.success())
-        .and_then(|(_, out, _)| serde_json::from_str::<serde_json::Value>(out.lines().last()?).ok());
+    let report = collect_doctor(&mut cmd);
     let mut checks = serde_json::Map::new();
     let mut web_probe = serde_json::Value::Null;
-    if let Some(items) = report.as_ref().and_then(|v| v["items"].as_array()) {
+    if let Some(items) = report["items"].as_array() {
         for item in items {
             if let Some(id) = item["id"].as_str() {
                 checks.insert(id.to_owned(), item["status"].clone());
@@ -985,7 +1041,9 @@ fn diagnose_bundle(root: &std::path::Path) -> serde_json::Value {
     let ok = missing.is_empty() && webview.is_some()
         && ["python", "ccmz_engine"].iter().all(|id| checks.get(*id).is_some_and(|s| s == "ok"));
     serde_json::json!({"ok":ok,"version":env!("CARGO_PKG_VERSION"),"missing":missing,
-                       "webview2":webview,"checks":checks,"web_probe":web_probe})
+                       "webview2":webview,"checks":checks,"web_probe":web_probe,
+                       "elapsed_ms":report["elapsed_ms"],"error_code":report["error_code"],
+                       "error":report["error"]})
 }
 
 fn main() {
