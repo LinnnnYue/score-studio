@@ -1158,7 +1158,7 @@ function remapLibraryEntries(dir, results) {
   saveLibraryState(state);
 }
 
-function visibleScores(items, state, view, query) {
+function visibleScores(items, state, view, query, sort = "default") {
   const normalize = s => String(s || '').normalize('NFKC').toLowerCase().replace(/\\/g, '/');
   const words = normalize(query).trim().split(/\s+/).filter(Boolean);
   const matches = items.filter(it => {
@@ -1171,7 +1171,16 @@ function visibleScores(items, state, view, query) {
     .map(rel => byPath.get(rel)).filter(Boolean);
   if (view !== 'all') return sorted;
   const pinned = new Set(sorted);
-  return [...sorted, ...matches.filter(it => !pinned.has(it))];
+  const rest = matches.filter(it => !pinned.has(it));
+  if (['title', 'artist', 'pages'].includes(sort)) {
+    const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+    rest.sort((a, b) => {
+      const order = sort === 'pages' ? (a.pages || Infinity) - (b.pages || Infinity)
+        : collator.compare(a[sort] || '\uffff', b[sort] || '\uffff');
+      return order || collator.compare(a.title || a.name, b.title || b.name);
+    });
+  }
+  return [...sorted, ...rest];
 }
 
 function togglePinned(rel) {
@@ -1404,7 +1413,8 @@ function renderLibrary(items) {
 
 function filterLibrary() {
   const state = libraryState(dirBox.textContent);
-  const items = visibleScores(libItems, state, libraryView, $('libSearch').value);
+  const items = visibleScores(libItems, state, libraryView, $('libSearch').value, $('libSort').value);
+  $('libSort').hidden = libraryView !== 'all';
   $('libCount').textContent = items.length + ' / ' + libItems.length + ' 份';
   $('libForget').hidden = libraryView !== 'recent' || !state.recent.length;
   document.querySelectorAll('[data-library]').forEach(btn => {
@@ -1475,6 +1485,7 @@ async function loadLibrary() {
   }
 }
 
+$('libSort').addEventListener('change', () => { coverGrid.scrollTop = 0; filterLibrary(); });
 $('libSearch').addEventListener('input', () => { $('libGrid').scrollTop = 0; filterLibrary(); });
 
 // ============ 巡检 ============
@@ -1497,7 +1508,7 @@ let inspUpdated = new Set(); // 本次「联网补全专辑」实际新增的行
 function recalcSuggested(r) {
   const segs = [r.sug_title, r.sug_artist, r.sug_album].filter((s) => s && s.trim());
   r.suggested = segs.join('-') + '.pdf';
-  r.needs_rename = true;
+  r.needs_rename = !r.review_reason && r.suggested !== r.name;
 }
 
 // 专辑列内联编辑：双击进入输入框，回车/失焦提交并实时重算建议名
@@ -1505,7 +1516,7 @@ function startAlbumEdit(cell) {
   if (cell.querySelector('.album-input')) return; // 已在编辑中
   const idx = Number(cell.dataset.albumIdx);
   const r = inspRows[idx];
-  if (!r) return;
+  if (!r || r.review_reason) return;
   cell.innerHTML = `<input class="album-input" maxlength="80" value="${esc(r.sug_album || '')}">`;
   const inp = cell.querySelector('.album-input');
   inp.dataset.idx = idx;
@@ -1537,7 +1548,7 @@ function commitAlbumEdit(inp) {
 
 // rel 可能含子目录前缀；改名必须保留原目录，否则会把文件挪到根目录
 function renamePair(r) {
-  if (!r || !r.needs_rename || !r.suggested) return null;
+  if (!r || r.review_reason || !r.needs_rename || !r.suggested) return null;
   const rel = r.rel || r.name;
   if (!rel || r.suggested === rel) return null;
   const i = rel.lastIndexOf('/');
@@ -1569,20 +1580,20 @@ function renderInspect() {
     const curParts = [];
     if (r.cur_album) curParts.push('专·' + esc(r.cur_album));
     const cur = `<b>${esc(r.cur_title) || '?'}</b><br><span class="sub">${esc(r.cur_artist) || '未知歌手'}${curParts.length ? ' · ' + curParts.join(' · ') : ''}</span>`;
-    const det = r.has_text
-      ? `<span class="ok">✓ 文字</span> <b>${esc(r.det_title) || '—'}</b> / ${esc(r.det_artist) || '—'}`
-      : '<span class="warn">扫描件/无文字</span>';
-    const excerpt = `<div class="excerpt" title="${esc(r.text_excerpt || '—')}">${esc(r.text_excerpt) || '—'}</div>`;
+    const det = r.det_title
+      ? '<span class="ok">页眉</span> ' + esc(r.det_title)
+      : '<span class="muted">未识别到页眉</span>';
+    const reason = r.review_reason ? '<span class="warn">' + esc(r.review_reason) + '</span>' : '';
     const albumInner = r.sug_album
       ? `<span class="theme-chip" title="来源：${r.meta_album ? 'PDF元数据' : (r.cur_album ? '文件名' : '识别')}">${esc(r.sug_album)}</span>${r.sug_category ? `<span class="cat-chip">${esc(r.sug_category)}</span>` : ''}`
       : '<span class="muted">未定</span>';
     const updTag = inspUpdated.has(i) ? '<span class="updated-tag" title="本次联网补全新增">新增</span>' : '';
-    const album = `${albumInner}${updTag}<span class="album-edit" title="双击修改专辑">✎</span>`;
+    const album = r.review_reason ? albumInner : `${albumInner}${updTag}<span class="album-edit" title="双击修改专辑">✎</span>`;
     const rowClass = `${r.needs_rename ? 'needs' : 'ok'}${inspUpdated.has(i) ? ' updated' : ''}`;
     html += `
       <div class="insp-row ${rowClass}" data-idx="${i}">
         <div class="cell-name" title="${esc(r.name)}">${esc(r.name)}</div>
-        <div class="cell-cur">${cur}<br>${det}${excerpt}</div>
+        <div class="cell-cur" title="${esc([r.cur_title, r.cur_artist, r.det_title, r.review_reason].filter(Boolean).join(' · '))}">${cur}<div>${det}</div>${reason}</div>
         <div class="cell-sug" title="${esc(r.suggested)}">${esc(r.suggested)}</div>
         <div class="cell-album" data-album-idx="${i}">${album}</div>
         <div class="cell-check"><input type="checkbox" ${checked} ${!r.needs_rename ? 'disabled' : ''}></div>
@@ -1590,6 +1601,7 @@ function renderInspect() {
   });
   html += '</div>';
   wrap.innerHTML = html;
+  updateApplyButton();
 
   wrap.querySelectorAll('.insp-row input[type="checkbox"]').forEach((cb) => {
     cb.addEventListener('change', (ev) => {
@@ -1652,7 +1664,7 @@ $('selNoneBtn').addEventListener('click', () => {
 $('albumAllBtn').addEventListener('click', async () => {
   const id = scanId;
   // 保留原始行号，便于「本次新增」高亮
-  const targets = inspRows.map((r, i) => ({ r, i })).filter((x) => x.r.sug_title && !x.r.sug_album);
+  const targets = inspRows.map((r, i) => ({ r, i })).filter((x) => !x.r.review_reason && x.r.sug_title && !x.r.sug_album);
   if (!targets.length) {
     statText.textContent = '没有待补全的空白专辑';
     return;

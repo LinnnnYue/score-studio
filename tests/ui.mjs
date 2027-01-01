@@ -69,3 +69,8 @@ assert.equal(run("libraryState('A').pinned.length"), 0);
 run("remapLibraryEntries('B',[{old:'乙/改名.pdf',new:'乙/晨光.pdf',ok:true}])");
 assert.equal(run("libraryState('B').pinned[0]"), '乙/晨光.pdf');
 console.log('Library history, namespace, rename and search passed');
+
+run("const sortable = [10,2,3].map(n=>({name:String(n), title:'练习'+n, pages:12-n}))");
+assert.equal(run("visibleScores(sortable,{pinned:['3']},'all','','title').map(i=>i.name).join()"),'3,2,10');
+assert.equal(run("visibleScores(sortable,{pinned:[]},'all','','pages')[0].name"),'10');
+assert.equal(run("renamePair({needs_rename:true,review_reason:'保留编配版本',name:'A.pdf',suggested:'B.pdf'})"),null);

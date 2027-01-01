@@ -127,20 +127,57 @@ def pdf_pages(path: str) -> int:
         return 0
 
 
+def _unsafe_field(value):
+    import unicodedata
+    return any(ch in '□■�' or unicodedata.category(ch) in ('Co','Cs','Cc','Cn')
+               for ch in value) or bool(re.search(r'(?:\b\d+\s+){3}\d+\b', value))
+
+
+def _library_fields(base):
+    # Keep paired subtitle dashes and a parenthesized translation together.
+    match = re.fullmatch(r'(.+?\s[-–—][^-–—]+[-–—](?:\s*[(（].+?[)）])?)\s*[-–—_]\s*(.+)', base)
+    if match:
+        artist = _clean_artist(_strip_arrangement(match[2]))
+        if artist and not re.search(r'[-–—_]', artist):
+            return match[1], artist, ''
+    return split_name(base)
+
+
+def _same_heading(a, b):
+    import unicodedata
+    def key(value):
+        return ''.join(unicodedata.normalize('NFKC', value).casefold().split())
+    return key(a) == key(b)
+
+
 def first_page_text(path: str, max_chars: int = 800) -> str:
+    """Read a single prominent header. Never concatenate the score's text layer."""
     fitz = _fitz()
     if not fitz:
         return ''
     try:
-        d = fitz.open(path)
-        if d.page_count == 0:
-            d.close()
-            return ''
-        txt = d[0].get_text()
-        d.close()
-        # 简单清洗：把多行合并，折叠空白
-        txt = re.sub(r'\s+', ' ', txt).strip()
-        return txt[:max_chars]
+        with fitz.open(path) as doc:
+            if not doc.page_count:
+                return ''
+            page = doc[0]
+            width, height = page.cropbox.width, page.cropbox.height
+            options = []
+            for block in page.get_text('dict', flags=0, clip=fitz.Rect(0, 0, width, height * .24))['blocks']:
+                for line in block.get('lines', []):
+                    spans = line['spans']
+                    if not spans or any(re.search('leland|bravura|musejazz|music|emmentaler', p['font'], re.I)
+                                        for p in spans):
+                        continue
+                    title = ''.join(p['text'] for p in spans).strip()
+                    if (not title or len(title) > min(100, max_chars) or _unsafe_field(title)
+                            or not any(c.isalpha() for c in title)
+                            or re.match(r'^(?:pulu\b|bpm\b|[♩♪♫]|作词|作曲|编曲|演唱)', title, re.I)):
+                        continue
+                    left, top, right, _ = line['bbox']
+                    size = max(p['size'] for p in spans)
+                    if size >= 13 and abs((left+right)/2 - width/2) <= width * .32:
+                        options.append((size, -top, title))
+            return max(options)[2] if options else ''
     except Exception:
         return ''
 
@@ -443,7 +480,7 @@ def _pdf_walk(dir_path: str):
 def _entry_for(full: str, rel: str, base: str, with_text: bool) -> dict:
     """对单个 PDF 做解析（仅在变更或需文字时调用）。with_text 控制是否抽首页文字。"""
     key = _file_key(full)
-    title, artist, album = split_name(base)
+    title, artist, album = _library_fields(base)
     # 单次 fitz.open 取页数；文字按需（巡检才抽，曲库列表不抽 → 零占用）
     pages = pdf_pages(full)
     text = first_page_text(full) if with_text else ''
@@ -464,7 +501,8 @@ def _entry_for(full: str, rel: str, base: str, with_text: bool) -> dict:
         'pages': pages,
         'size': os.path.getsize(full) if os.path.isfile(full) else 0,
         'key': key,
-        'text_excerpt': text[:220],
+        'header_version': 2,
+        'text_excerpt': text,
         'det_theme': detected,
         'meta_title': meta.get('title', ''),
         'meta_artist': meta.get('author', ''),
@@ -515,7 +553,7 @@ def build_index(dir_path: str, with_text: bool = False, force: bool = False) -> 
         if not cached and rel == filename:
             # 旧缓存用 name 作 key，顶层文件可命中
             cached = old.get(filename)
-        if cached and 'matched_fields' in cached and cached.get('key') == key and not force:
+        if cached and cached.get('header_version') == 2 and cached.get('key') == key and not force:
             if with_text and not cached.get('text_checked'):
                 # 巡检需要文字但缓存为空 → 重新抽取
                 try:
@@ -651,18 +689,20 @@ def inspect_library(dir_path: str) -> list:
         if not f:
             continue
         base = os.path.splitext(os.path.basename(f))[0]
-        cur_t, cur_a, cur_album = split_name(base)
+        cur_t, cur_a, cur_album = e['title'], e['artist'], e.get('album', '')
         text = e.get('text_excerpt', '') or ''
         meta_t = e.get('meta_title', '') or ''
         meta_a = e.get('meta_artist', '') or ''
         meta_album = e.get('meta_album', '') or ''
 
-        det_t, det_a = '', ''
-        if text:
-            det_t, det_a = _parse_title_fields_local(text)
-
-        sug_t = det_t or cur_t or meta_t
-        sug_a = det_a or cur_a or meta_a
+        det_t, det_a = text, ''
+        sug_t = cur_t or meta_t
+        sug_a = cur_a or meta_a
+        review = '' if e.get('text_checked') else '读取失败，请核对'
+        if text and not e.get('matched_fields') and not _same_heading(text, sug_t):
+            review = '页眉与文件名不符'
+        if _strip_arrangement(base) != base and not e.get('matched_fields'):
+            review = '保留编配版本'
         # 专辑基线：文件名解析(来源作品) > PDF 元数据(/Subject) > 本地IP真名(离线)
         local_tag = _local_album_tag(sug_t, sug_a)
         local_album = local_tag.get('album', '') if local_tag else ''
@@ -676,7 +716,11 @@ def inspect_library(dir_path: str) -> list:
         normalized_current = normalize_filename(base)
 
         # 是否需要改名：建议名与当前规范化名不同，或当前含非法/下划线等分隔符
-        needs = (sug_name != normalized_current) and bool(sug_t)
+        if any(_unsafe_field(x) for x in (sug_t, sug_a, sug_album, sug_name)):
+            review = '字段含异常符号'
+        if review:
+            sug_name = base
+        needs = not review and (sug_name != normalized_current) and bool(sug_t)
 
         rows.append({
             'rel': f,
@@ -697,6 +741,7 @@ def inspect_library(dir_path: str) -> list:
             'sug_album': sug_album,
             'sug_category': local_cat,
             'suggested': sug_name + '.pdf',
+            'review_reason': review,
             'needs_rename': needs,
             'has_text': bool(text.strip()),
         })
@@ -1195,6 +1240,8 @@ def rename_items(dir_path: str, pairs):
             if fields is not None and (not isinstance(fields, dict) or
                     not all(isinstance(fields.get(k), str) for k in ('title', 'artist', 'album'))):
                 raise ValueError('预览字段无效，请重新扫描')
+            if fields and any(_unsafe_field(x) for x in (after.name, fields['title'], fields['artist'], fields['album'])):
+                raise ValueError('预览中含异常符号，请核对文件名')
             original = read_pdf_metadata(src) if fields else {}
             os.rename(src, dst)
             # 清理旧缓存（缓存按 basename 命名；rel 含子目录前缀时须取 basename）
