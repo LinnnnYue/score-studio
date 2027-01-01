@@ -1,0 +1,42 @@
+name: Score Studio 0.3.20 installation checks
+on:
+  push:
+    branches: [qa/0.3.20-install]
+permissions:
+  contents: write
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [Fresh, Upgrade]
+    runs-on: windows-11-arm
+    timeout-minutes: 25
+    steps:
+      - name: Verify installer integrity
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = 'LinnnnYue/score-studio'
+          $candidate = 'Score-Studio_0.3.20_x64-setup.exe'
+          $previous = 'Score-Studio_0.3.19_x64-setup.exe'
+          gh api "repos/$repo/releases/assets/982256375" -H "Accept: application/octet-stream" > $candidate
+          if ($LASTEXITCODE) { throw 'Could not download draft installer' }
+          gh release download v0.3.19 -R $repo --pattern $previous
+          if ($LASTEXITCODE) { throw 'Could not download previous installer' }
+          if ((Get-FileHash $candidate).Hash -ne '17034E29EDDDE1C91B44217B34A257D64C754BD9588EA90BDF92D59ABC16FE16') { throw 'Candidate hash mismatch' }
+          if ((Get-FileHash $previous).Hash -ne 'A0E267E3524B0CE7D83283F1BCFBA5B6CAF68B7C47F358FF65BC8B3CC933C61D') { throw 'Previous hash mismatch' }
+          gh api "repos/$repo/contents/tests/test_install_upgrade.ps1?ref=367db3e4e1c8da226e18061351f7d8e461a84ba5" -H 'Accept: application/vnd.github.raw+json' > check.ps1
+          if ($LASTEXITCODE) { throw 'Could not load acceptance script' }
+      - name: Install on a disposable Windows 11 Arm64 runner
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, OSArchitecture | Format-List
+          . ./check.ps1
+          $script:ExpectedCandidateVersion = '0.3.20'
+          $script:ExpectedPreviousVersion = '0.3.19'
+          Write-Host 'Testing previous 0.3.19 and candidate 0.3.20, using actual file and registry versions'
+          $code = Invoke-Acceptance -Candidate "$PWD/Score-Studio_0.3.20_x64-setup.exe" -Previous "$PWD/Score-Studio_0.3.19_x64-setup.exe" -Scenario ${{ matrix.scenario }} -DisposableVM $true
+          exit $code
