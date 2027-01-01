@@ -689,3 +689,19 @@ body.tauri .win, body.appmode .win {
   .statusbar > :last-child { display: none; }
   .lib-body { inset-inline: 9px; }
 }
+
+.lib-search-wrap { display:flex; gap:6px; }
+#libSort {
+  color:var(--gold); background:var(--ink); border:1px solid var(--line-2);
+  font:inherit; font-size:12px; border-radius:10px; padding:0 5px; cursor:pointer;
+}
+#libSort:focus-visible { outline:1px solid var(--gold); }
+.insp-head, .insp-row {
+  grid-template-columns:minmax(0,1.35fr) minmax(0,1.55fr) minmax(0,1.3fr) minmax(0,1fr) 40px;
+}
+.insp-head { border-left:3px solid transparent; }
+.cell-cur, .cell-cur > * {
+  display:block; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  line-height:1.5;
+}
+.cell-cur br { display:none; }

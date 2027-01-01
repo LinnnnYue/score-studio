@@ -26,7 +26,7 @@
       <div class="nav-item" data-view="library"><span class="ic">♪</span> 曲库</div>
       <div class="nav-item" data-view="inspect"><span class="ic">❖</span> 巡检</div>
       <div class="nav-item" data-view="settings"><span class="ic">⚙</span> 设置</div>
-      <div class="foot">古典 · 巴洛克<br/>曲谱工坊 v0.3.19<br/><span style="color:var(--gold)">锚点：无边框高级感</span></div>
+      <div class="foot">古典 · 巴洛克<br/>曲谱工坊 v0.3.20<br/><span style="color:var(--gold)">锚点：无边框高级感</span></div>
     </div>
 
     <!-- 主区 -->
@@ -108,10 +108,14 @@
           <div class="lib-main">
             <div class="lib-toolbar">
               <div>
-                <div class="hero-h">已皈依的形制</div>
+                <div class="hero-h">我的曲库</div>
                 <div class="hero-p">星标置顶常用谱，按空格组合搜索。</div>
               </div>
               <div class="lib-search-wrap">
+                <select id="libSort" aria-label="曲库排序" title="曲库排序（置顶优先）">
+                  <option value="default">默认</option><option value="title">曲名</option>
+                  <option value="artist">歌手</option><option value="pages">页数</option>
+                </select>
                 <input class="input lib-search" id="libSearch" type="search" aria-label="搜索曲谱" placeholder="搜索曲名、歌手、专辑或目录" />
               </div>
             </div>
@@ -132,7 +136,7 @@
       <!-- 巡检视图 -->
       <div class="view hidden" id="view-inspect">
         <div class="hero-h">巡检 · 命名规范化</div>
-        <div class="hero-p">扫描曲库命名结构，提取 PDF 首页标题/歌手，联网补全真实专辑（iTunes 取证，动漫/游戏/影视 IP 本地兜底）。先预览，确认后再改文件名。</div>
+        <div class="hero-p">按文件名解析曲名与歌手，用 PDF 页眉核对。编配版本和存疑条目保留原名。联网补全专辑前会征求确认。</div>
         <div class="insp-actions">
           <button class="btn-gold" id="scanBtn">扫描曲库</button>
           <button class="btn-ghost" id="albumAllBtn">联网补全专辑</button>

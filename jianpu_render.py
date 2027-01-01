@@ -218,9 +218,9 @@ def _voice_cells(entries, number):
     return cells, end
 
 
-def _annotate_voice(cells, warnings):
+def _annotate_voice(cells, warnings, verse_keys=None):
     """Keep the same lyric row for each verse and label complete tuplets just once."""
-    keys = {key for n in cells for key in n.get('verses', {})}
+    keys = verse_keys or {key for n in cells for key in n.get('verses', {})}
     order = sorted(keys, key=lambda key: (not key.isdecimal(), int(key) if key.isdecimal() else key))
     for n in cells:
         if order:
@@ -235,7 +235,10 @@ def _annotate_voice(cells, warnings):
         group = cells[i:i+count]
         if len(group) == count and all(
                 x.get('tuplet') == count and x.get('normal') == n.get('normal')
-                and x.get('written') == n.get('written') for x in group):
+                and x.get('written') == n.get('written')
+                and (j == 0 or 'start' not in x.get('boundaries', ()))
+                and (j == count - 1 or 'stop' not in x.get('boundaries', ()))
+                for j, x in enumerate(group)):
             for index, cell in enumerate(group):
                 cell['tuplet_position'] = index
             i += count
@@ -371,6 +374,7 @@ def parse_musicxml(xml: str) -> dict:
                         beats=float(span), written=float(span * actual / normal),
                         tuplet=actual if actual != normal else 0,
                         tie_start=bool(ties & {'start','continue'}), tie_stop=bool(ties & {'stop','continue'}),
+                        boundaries=[t.get('type') for t in item.findall('notations/tuplet')],
                         lyric=lyric, verses=verses, normal=normal)
             if stacked:
                 if not chord_base or chord_base[0] != voice or chord_base[1] != span or rest or chord_base[2]['is_rest']:
@@ -378,6 +382,7 @@ def parse_musicxml(xml: str) -> dict:
                 cells = _timed_cells(note)
                 if len(cells) != 1 or len(_timed_cells(chord_base[2])) != 1:
                     raise ValueError(f'第 {number} 小节叠音需要拆分，请使用五线谱。')
+                chord_base[2]['boundaries'].extend(note['boundaries'])
                 chord_base[2].setdefault('stack', []).append(cells[0])
                 continue
             chord_base = (voice, span, note)
@@ -390,7 +395,6 @@ def parse_musicxml(xml: str) -> dict:
         lanes, lengths = {}, []
         for v in order:
             lanes[v], length = _voice_cells(voices[v], number)
-            _annotate_voice(lanes[v], warnings)
             lengths.append(length)
         pitched = [v for v in order if any(not n['is_rest'] for n in lanes[v])]
         voice = next(iter(pitched or order))
@@ -410,6 +414,15 @@ def parse_musicxml(xml: str) -> dict:
         measures.append(dict(number=number, notes=notes, voices=lanes, fifths=fifths, beats=beats, beat_type=unit,
                              change=' · '.join(changes), expected=float(expected), voice=voice,
                              rehearsal=measure.findtext('.//rehearsal', '').strip()))
+    # A verse can be silent for an entire measure. Keep its slot in that voice.
+    verse_keys = {}
+    for bar in measures:
+        for v, cells in bar['voices'].items():
+            for n in cells:
+                verse_keys.setdefault(v, set()).update(n.get('verses', {}))
+    for bar in measures:
+        for v, cells in bar['voices'].items():
+            _annotate_voice(cells, warnings, verse_keys.get(v))
     first = measures[0] if measures else dict(fifths=0, beats=4, beat_type=4)
     if bad:
         warnings.add('请复核小节时值 ' + '、'.join(n for n, _, _ in bad[:6]))

@@ -958,6 +958,29 @@ fn fit_axis(pos: i32, size: u32, origin: i32, available: u32) -> (i32, u32) {
     (pos.clamp(origin, last), fitted)
 }
 
+// A horizontal span is intentional when each display covers the whole window
+// height. A gap, a taskbar or a disconnected monitor still triggers recovery.
+#[cfg(any(target_os = "windows", test))]
+fn spans_work_areas(
+    (x, y, width, height): (i32, i32, u32, u32),
+    areas: &[(i32, i32, u32, u32)],
+) -> bool {
+    let mut edge = i64::from(x);
+    let right = edge + i64::from(width);
+    let bottom = i64::from(y) + i64::from(height);
+    while edge < right {
+        let next = areas.iter()
+            .filter(|&&(a, b, _, h)| i64::from(a) <= edge && b <= y && i64::from(b) + i64::from(h) >= bottom)
+            .map(|&(a, _, w, _)| i64::from(a) + i64::from(w))
+            .max().unwrap_or(edge);
+        if next <= edge {
+            return false;
+        }
+        edge = next;
+    }
+    true
+}
+
 #[cfg(target_os = "windows")]
 fn fit_work_area<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     if window.is_maximized().unwrap_or(false) || window.is_minimized().unwrap_or(false)
@@ -977,6 +1000,17 @@ fn fit_work_area<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     let (x, width) = fit_axis(pos.x, size.width.max(min_w), area.position.x, area.size.width);
     let (y, height) = fit_axis(pos.y, size.height.max(min_h), area.position.y, area.size.height);
     let _ = window.set_min_size(Some(tauri::PhysicalSize::new(min_w, min_h)));
+    if x != pos.x && y == pos.y && size.width >= min_w && height == size.height {
+        if let Ok(monitors) = window.available_monitors() {
+            let areas: Vec<_> = monitors.iter().map(|m| {
+                let r = m.work_area();
+                (r.position.x, r.position.y, r.size.width, r.size.height)
+            }).collect();
+            if spans_work_areas((pos.x, pos.y, size.width, size.height), &areas) {
+                return;
+            }
+        }
+    }
     if (width, height) != (size.width, size.height) {
         let _ = window.set_size(tauri::PhysicalSize::new(width, height));
     }
@@ -988,6 +1022,16 @@ fn fit_work_area<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
 #[cfg(test)]
 mod placement_tests {
     use super::fit_axis;
+
+    #[test]
+    fn across_adjacent_displays() {
+        let areas = [(-1920, 0, 1920, 1040), (0, 50, 2560, 1350)];
+        let window = (-400, 80, 1200, 800);
+        assert!(super::spans_work_areas(window, &areas));
+        assert!(!super::spans_work_areas(window, &areas[..1]));
+        assert!(!super::spans_work_areas((-400, 0, 1200, 800), &areas));
+        assert!(!super::spans_work_areas(window, &[areas[0], (20, 0, 1920, 1080)]));
+    }
 
     #[test]
     fn negative_origin_and_reserved_space() {
